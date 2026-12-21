@@ -1,5 +1,5 @@
+use serde::Deserialize;
 use serde::de::Deserializer;
-use serde::{Deserialize, Serialize};
 
 // 避免网站返回了数字携带小数或null做补全
 fn deserialize_f64_to_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -48,18 +48,4 @@ pub struct LyricDetails {
     synced_lyrics: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyricsfile: Option<String>,
-}
-
-/// StageAPI 约定歌词接受方式
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase", tag = "type")]
-#[serde(rename = "netease")]
-pub struct StageNeteaseLyricSource {
-    pub yrc: StageNeteaseLyricBranch,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct StageNeteaseLyricBranch {
-    pub lyric: String,
 }

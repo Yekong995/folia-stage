@@ -1,13 +1,13 @@
 use std::error::Error;
 
+use crate::cosine_similarity;
+use crate::lrclib::lrclib_structs::{LyricDetails, TrackDetails};
+use crate::model::e5_base::Embedder;
+use crate::structs::stage_structs::StageNeteaseLyricSource;
+
 use reqwest::Client;
 use saphyr::{LoadableYamlNode, Yaml};
 use tracing::info;
-
-use super::lrclib_structs::{
-    LyricDetails, StageNeteaseLyricBranch, StageNeteaseLyricSource, TrackDetails,
-};
-use crate::model::e5_base::Embedder;
 
 static URL: &str = "https://lrclib.net";
 
@@ -19,21 +19,21 @@ pub async fn fetch_lyric(
     artist: String,
     album: String,
     model: &Embedder,
-) -> Result<StageNeteaseLyricSource, Box<dyn Error>> {
-    let id = match search(&client, keyword, duration, artist, album, &model).await {
-        Ok(id) => id,
+) -> Result<(StageNeteaseLyricSource, f32), Box<dyn Error>> {
+    let (id, points) = match search(&client, keyword, duration, artist, album, &model).await {
+        Ok((id, points)) => (id, points),
         Err(e) => return Err(e),
     };
 
     let url = format!("{}/api/get/{}", URL, id);
     let response = client.get(&url).send().await?;
     if response.status() != 200 {
-        return Err(format!("获取歌词失败: {}", response.status()).into());
+        return Err(format!("LRCLib 获取歌词失败: {}", response.status()).into());
     }
     let lyrics: LyricDetails = response.json().await?;
 
     if lyrics.instrumental {
-        return Err(format!("没有可用歌词: {}", lyrics.name).into());
+        return Err(format!("LRCLib 没有可用歌词: {}", lyrics.name).into());
     }
 
     // LRCLib 现在几乎每份歌词都包含 lyricsfile 因此不对其他变量进行解析
@@ -42,11 +42,11 @@ pub async fn fetch_lyric(
             Ok(lyric) => lyric,
             Err(e) => return Err(e),
         };
-        let netease_lyric = StageNeteaseLyricSource { yrc: lyric };
+        let netease_lyric = StageNeteaseLyricSource::from_yrc(lyric);
         info!("LRCLib 成功获取歌词");
-        return Ok(netease_lyric);
+        return Ok((netease_lyric, points));
     }
-    return Err(format!("没有可用同步或逐字歌词").into());
+    return Err(format!("LRCLib 没有可用同步或逐字歌词").into());
 }
 
 /// 从 LRCLib 查找匹配的歌曲数据
@@ -61,7 +61,7 @@ async fn search(
     artist: String,
     album: String,
     model: &Embedder,
-) -> Result<u64, Box<dyn Error + Send + Sync>> {
+) -> Result<(u64, f32), Box<dyn Error + Send + Sync>> {
     let search_url = format!("{}{}{}", URL, "/api/v2/search?q=", keyword);
     let response = client.get(search_url).send().await?;
     info!("LRCLib 搜索中...");
@@ -133,26 +133,37 @@ async fn search(
         }
     }
 
-    Ok(arr.get(best_idx.unwrap()).unwrap().id.clone())
+    Ok((arr.get(best_idx.unwrap()).unwrap().id.clone(), best_points))
 }
 
 /// 传入 YAML 进行解析并转换格式成网易格式歌词
-fn parse_yaml(data: String) -> Result<StageNeteaseLyricBranch, Box<dyn Error>> {
+fn parse_yaml(data: String) -> Result<String, Box<dyn Error>> {
     let lyrics = Yaml::load_from_str(&data)?;
     let lyric = &lyrics[0];
 
     let lines = lyric["lines"].as_vec().unwrap();
     if lines.is_empty() {
-        return Err(format!("没有任何同步歌词").into());
+        return Err(format!("LRCLib 没有任何同步歌词").into());
     }
 
     let mut structured_lrc: Vec<String> = Vec::new();
     let mut last_end_ms: Option<i64> = None;
     for line in lines {
-        let start_ms = line["start_ms"].as_integer().unwrap();
+        let Some(start_ms) = line
+            .as_mapping_get("start_ms")
+            .and_then(|ms| ms.as_integer())
+        else {
+            continue;
+        };
 
         // 有些句子不携带结束时间，比如最后一句
         let end_ms = line.as_mapping_get("end_ms").and_then(|ms| ms.as_integer());
+        // 统一用 as_mapping_get 获取，并过滤掉空数组情况
+        let words = line
+            .as_mapping_get("words")
+            .and_then(|w| w.as_sequence())
+            .filter(|ws| !ws.is_empty());
+
         if let Some(prev_end) = last_end_ms {
             let gap = start_ms - prev_end;
             if gap >= 1000 {
@@ -161,10 +172,10 @@ fn parse_yaml(data: String) -> Result<StageNeteaseLyricBranch, Box<dyn Error>> {
         }
 
         let line_end = end_ms.unwrap_or_else(|| {
-            line["words"]
-                .as_sequence()
+            words
                 .and_then(|ws| ws.last())
-                .and_then(|w| w["start_ms"].as_integer())
+                .and_then(|w| w.as_mapping_get("start_ms"))
+                .and_then(|ms| ms.as_integer())
                 .map(|s| s + 500)
                 .unwrap_or(start_ms)
         });
@@ -172,35 +183,40 @@ fn parse_yaml(data: String) -> Result<StageNeteaseLyricBranch, Box<dyn Error>> {
         let line_dur = (line_end - start_ms).max(0);
         let mut yrc_line = format!("[{},{}]", start_ms, line_dur);
 
-        if let Some(words) = line["words"].as_sequence() {
+        if let Some(words) = words {
             for (i, w) in words.iter().enumerate() {
-                let w_text = w["text"].as_str().unwrap_or("");
-                let w_start = w["start_ms"].as_integer().unwrap_or(start_ms);
+                let w_text = w
+                    .as_mapping_get("text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                let w_start = w
+                    .as_mapping_get("start_ms")
+                    .and_then(|ms| ms.as_integer())
+                    .unwrap_or(start_ms);
                 // 下一个字的 start_ms，最后一个字用当前行的 line_end 兜底
                 let w_end = words
                     .get(i + 1)
-                    .and_then(|next| next["start_ms"].as_integer())
+                    .and_then(|next| next.as_mapping_get("start_ms"))
+                    .and_then(|ms| ms.as_integer())
                     .unwrap_or(line_end);
 
                 let w_dur = (w_end - w_start).max(0);
                 yrc_line.push_str(&format!("({},{},0){}", w_start, w_dur, w_text));
             }
         } else {
-            let text = line["text"].as_str().unwrap_or("");
-            yrc_line.push_str(&format!("({},{}){}", start_ms, line_dur, text));
+            let text = line
+                .as_mapping_get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            // 补回缺失的 `,0`，与上面的 YRC 词元格式保持一致
+            yrc_line.push_str(&format!("({},{},0){}", start_ms, line_dur, text));
         }
-        last_end_ms = end_ms;
+
+        last_end_ms = Some(line_end);
         structured_lrc.push(yrc_line);
     }
 
-    Ok(StageNeteaseLyricBranch {
-        lyric: structured_lrc.join("\n"),
-    })
-}
-
-/// 计算余弦相似度
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    Ok(structured_lrc.join("\n"))
 }
 
 #[cfg(test)]
@@ -250,14 +266,14 @@ mod tests {
             .build()
             .unwrap();
         let model = Embedder::new().unwrap();
-        let keyword = "Where Did You Go (G.E.M. 重生版)".to_string();
-        let duration: u64 = 3 * 60 + 54;
+        let keyword = "原来你什么都不要".to_string();
+        let duration: u64 = 3 * 60 + 43;
         let result = fetch_lyric(
             &client,
             keyword,
             duration,
-            "G.E.M.".into(),
-            "I AM GLORIA".into(),
+            "Stefanie Sun".into(),
+            "自选集".into(),
             &model,
         )
         .await;
