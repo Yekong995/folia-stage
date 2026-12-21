@@ -1,12 +1,8 @@
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-mod lrclib;
-mod model;
-mod structs;
 use crate::lrclib::lrclib_service::fetch_lyric;
-use crate::lrclib::lrclib_structs::StageNavidromeLyricSource;
 use crate::model::e5_base::Embedder;
-use crate::structs::stage_structs::StageLyricsClockRequest;
+use crate::structs::stage_structs::{CoverData, StageLyricsRequest};
 use folia_stage::*;
 
 use base64::Engine as _;
@@ -17,50 +13,12 @@ use reqwest::Client;
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 
-use arc_swap::ArcSwap;
 use futures::StreamExt;
-use serde::Serialize;
 use tokio::signal;
 use tracing::{Level, error, info};
 
 static FOLIA_URL: OnceLock<String> = OnceLock::new();
 static FOLIA_TOKEN: OnceLock<String> = OnceLock::new();
-
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct CoverData {
-    mime_type: String,
-    data: String,
-}
-
-#[derive(Serialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-struct StageLyricsRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    artist: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    album: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lyric_source: Option<StageNavidromeLyricSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    duration_ms: Option<u128>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cover: Option<Arc<CoverData>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    position_ms: Option<u128>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    paused: Option<bool>,
-}
-
-pub static STAGE_LYRICS_SESSION: LazyLock<ArcSwap<StageLyricsClockRequest>> =
-    LazyLock::new(|| ArcSwap::from_pointee(StageLyricsClockRequest::default()));
-
-/// 直接储存所有变量
-pub fn store_session(request: Arc<StageLyricsClockRequest>) {
-    STAGE_LYRICS_SESSION.store(request);
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -100,6 +58,11 @@ async fn start_service(
     client: &Client,
     model: &Embedder,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+    let mut header = HeaderMap::new();
+    header.insert(reqwest::header::USER_AGENT, ua.parse().unwrap());
+    let lyric_service_client = Client::builder().default_headers(header).build().unwrap();
+
     let source = MediaSourceBuilder::new().build().await?;
     let mut stream = source.event_stream().await?;
 
@@ -107,6 +70,7 @@ async fn start_service(
         match event {
             MediaEvent::TrackChanged { player_name, track } => {
                 let lyric_source = fetch_lyric(
+                    &lyric_service_client,
                     track.title.clone(),
                     track.duration.map(|d| d.as_secs() as u64).unwrap_or(0),
                     track.artist.clone().join(" "),
