@@ -124,8 +124,9 @@ async fn search(
             // 基础规则分：注意网易云是毫秒，这里除以 1000 转为秒再与目标 duration 比较
             // （如果你传入的 duration 也是毫秒，请改成 track.duration_ms.abs_diff(duration) <= 5000）
             let track_dur_sec = track.duration_ms / 1000;
-            if track_dur_sec.abs_diff(duration) <= 5 {
-                points += 1.0;
+            let diff_dur = track_dur_sec.abs_diff(duration) as f32;
+            if diff_dur <= 5.0 {
+                points -= diff_dur; // 时间越接近扣越少
             }
 
             // 取出该 track 对应的 3 个向量

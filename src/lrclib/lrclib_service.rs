@@ -110,8 +110,9 @@ async fn search(
         let mut points = 0.0f32;
 
         // 基础规则分
-        if track_dur.abs_diff(duration) <= 5 {
-            points += 1.0;
+        let diff_dur = track_dur.abs_diff(duration) as f32;
+        if diff_dur <= 5.0 {
+            points -= diff_dur; // 时间越接近扣越少
         }
         if track.has_word_sync {
             points += 1.0;

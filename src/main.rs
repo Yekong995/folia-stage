@@ -68,6 +68,12 @@ async fn start_service(
     while let Some(event) = stream.next().await {
         match event {
             MediaEvent::TrackChanged { player_name, track } => {
+                info!(
+                    "当前播放 | 歌名: {} 歌手: {}",
+                    track.title.clone(),
+                    track.artist.clone().join(", ")
+                );
+
                 let lyric_source = auto_select_lyric(
                     &lyric_service_client,
                     track.title.clone(),
