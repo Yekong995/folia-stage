@@ -1,12 +1,11 @@
 use std::error::Error;
 
 use reqwest::Client;
-use reqwest::header::HeaderMap;
 use saphyr::{LoadableYamlNode, Yaml};
 use tracing::info;
 
 use super::lrclib_structs::{
-    LyricDetails, StageNavidromeLyricSource, StageNavidromeStructuredLyricLine, TrackDetails,
+    LyricDetails, StageNeteaseLyricBranch, StageNeteaseLyricSource, TrackDetails,
 };
 use crate::model::e5_base::Embedder;
 
@@ -14,17 +13,13 @@ static URL: &str = "https://lrclib.net";
 
 /// 获得歌词，统一格式为 Navidrome Lyrics
 pub async fn fetch_lyric(
+    client: &Client,
     keyword: String,
     duration: u64,
     artist: String,
     album: String,
     model: &Embedder,
-) -> Result<StageNavidromeLyricSource, Box<dyn Error>> {
-    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
-    let mut header = HeaderMap::new();
-    header.insert("User-Agent", ua.parse().unwrap());
-    let client = Client::builder().default_headers(header).build().unwrap();
-
+) -> Result<StageNeteaseLyricSource, Box<dyn Error>> {
     let id = match search(&client, keyword, duration, artist, album, &model).await {
         Ok(id) => id,
         Err(e) => return Err(e),
@@ -47,11 +42,9 @@ pub async fn fetch_lyric(
             Ok(lyric) => lyric,
             Err(e) => return Err(e),
         };
-        let navidrome_lyric = StageNavidromeLyricSource {
-            structured_lyrics: lyric,
-        };
+        let netease_lyric = StageNeteaseLyricSource { yrc: lyric };
         info!("LRCLib 成功获取歌词");
-        return Ok(navidrome_lyric);
+        return Ok(netease_lyric);
     }
     return Err(format!("没有可用同步或逐字歌词").into());
 }
@@ -143,7 +136,8 @@ async fn search(
     Ok(arr.get(best_idx.unwrap()).unwrap().id.clone())
 }
 
-fn parse_yaml(data: String) -> Result<Vec<StageNavidromeStructuredLyricLine>, Box<dyn Error>> {
+/// 传入 YAML 进行解析并转换格式成网易格式歌词
+fn parse_yaml(data: String) -> Result<StageNeteaseLyricBranch, Box<dyn Error>> {
     let lyrics = Yaml::load_from_str(&data)?;
     let lyric = &lyrics[0];
 
@@ -152,54 +146,56 @@ fn parse_yaml(data: String) -> Result<Vec<StageNavidromeStructuredLyricLine>, Bo
         return Err(format!("没有任何同步歌词").into());
     }
 
-    let mut structured_lrc: Vec<StageNavidromeStructuredLyricLine> = Vec::new();
-    let mut last_end_ms = 0;
+    let mut structured_lrc: Vec<String> = Vec::new();
+    let mut last_end_ms: Option<i64> = None;
     for line in lines {
-        let text = line["text"].as_str().unwrap();
         let start_ms = line["start_ms"].as_integer().unwrap();
 
         // 有些句子不携带结束时间，比如最后一句
-        if let Some(end_ms) = line.as_mapping_get("end_ms").and_then(|ms| ms.as_integer()) {
-            if last_end_ms == 0 {
-                last_end_ms = end_ms;
-            } else {
-                // 在开始逐字解析前，先判断间奏是否 >= 1s
-                // 是的话插入上一次结尾的时间代表间奏
-                // 尽量避免逐字解析时将间奏时间也计入
-                if start_ms - last_end_ms >= 1000 {
-                    let structured_instrumental = StageNavidromeStructuredLyricLine {
-                        start: last_end_ms,
-                        value: "".into(),
-                    };
-                    structured_lrc.push(structured_instrumental);
-                }
+        let end_ms = line.as_mapping_get("end_ms").and_then(|ms| ms.as_integer());
+        if let Some(prev_end) = last_end_ms {
+            let gap = start_ms - prev_end;
+            if gap >= 1000 {
+                structured_lrc.push(format!("[{},{}]", prev_end, gap));
             }
-        } else {
-            // 清空避免下次出现 end_ms 与插入的间奏冲突
-            last_end_ms = 0;
-        };
-
-        if let Some(words) = line.as_mapping_get("words").and_then(|v| v.as_vec()) {
-            for word in words {
-                let text = word["text"].as_str().unwrap();
-                let start_ms = word["start_ms"].as_integer().unwrap();
-
-                let structured_word = StageNavidromeStructuredLyricLine {
-                    start: start_ms,
-                    value: text.into(),
-                };
-                structured_lrc.push(structured_word);
-            }
-        } else {
-            let structed_line = StageNavidromeStructuredLyricLine {
-                start: start_ms,
-                value: text.into(),
-            };
-            structured_lrc.push(structed_line);
         }
+
+        let line_end = end_ms.unwrap_or_else(|| {
+            line["words"]
+                .as_sequence()
+                .and_then(|ws| ws.last())
+                .and_then(|w| w["start_ms"].as_integer())
+                .map(|s| s + 500)
+                .unwrap_or(start_ms)
+        });
+
+        let line_dur = (line_end - start_ms).max(0);
+        let mut yrc_line = format!("[{},{}]", start_ms, line_dur);
+
+        if let Some(words) = line["words"].as_sequence() {
+            for (i, w) in words.iter().enumerate() {
+                let w_text = w["text"].as_str().unwrap_or("");
+                let w_start = w["start_ms"].as_integer().unwrap_or(start_ms);
+                // 下一个字的 start_ms，最后一个字用当前行的 line_end 兜底
+                let w_end = words
+                    .get(i + 1)
+                    .and_then(|next| next["start_ms"].as_integer())
+                    .unwrap_or(line_end);
+
+                let w_dur = (w_end - w_start).max(0);
+                yrc_line.push_str(&format!("({},{},0){}", w_start, w_dur, w_text));
+            }
+        } else {
+            let text = line["text"].as_str().unwrap_or("");
+            yrc_line.push_str(&format!("({},{}){}", start_ms, line_dur, text));
+        }
+        last_end_ms = end_ms;
+        structured_lrc.push(yrc_line);
     }
 
-    Ok(structured_lrc)
+    Ok(StageNeteaseLyricBranch {
+        lyric: structured_lrc.join("\n"),
+    })
 }
 
 /// 计算余弦相似度
@@ -246,10 +242,18 @@ mod tests {
 
     #[tokio::test]
     async fn lrclib_fetch_test() {
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+        let mut header = HeaderMap::new();
+        header.insert("User-Agent", ua.parse().unwrap());
+        let client = reqwest::Client::builder()
+            .default_headers(header)
+            .build()
+            .unwrap();
         let model = Embedder::new().unwrap();
         let keyword = "Where Did You Go (G.E.M. 重生版)".to_string();
         let duration: u64 = 3 * 60 + 54;
         let result = fetch_lyric(
+            &client,
             keyword,
             duration,
             "G.E.M.".into(),

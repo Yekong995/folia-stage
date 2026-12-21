@@ -50,19 +50,16 @@ pub struct LyricDetails {
     pub lyricsfile: Option<String>,
 }
 
-/// StageAPI 约定 Navidrome 形式歌词接受方式
+/// StageAPI 约定歌词接受方式
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase", tag = "type")]
-#[serde(rename = "navidrome")]
-pub struct StageNavidromeLyricSource {
-    pub structured_lyrics: Vec<StageNavidromeStructuredLyricLine>,
+#[serde(rename = "netease")]
+pub struct StageNeteaseLyricSource {
+    pub yrc: StageNeteaseLyricBranch,
 }
 
-/// Navidrome 格式歌词
 #[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase", tag = "type")]
-#[serde(rename = "navidrome")]
-pub struct StageNavidromeStructuredLyricLine {
-    pub start: i64,
-    pub value: String,
+#[serde(rename_all = "camelCase")]
+pub struct StageNeteaseLyricBranch {
+    pub lyric: String,
 }
