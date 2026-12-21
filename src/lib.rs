@@ -92,24 +92,27 @@ pub async fn auto_select_lyric(
     album: String,
     model: &Embedder,
 ) -> Result<StageNeteaseLyricSource, Box<dyn Error>> {
-    let (lrclib_lyric, lrclib_points) = match lrclib_service::fetch_lyric(
-        client,
-        keyword.clone(),
-        duration,
-        artist.clone(),
-        album.clone(),
-        model,
-    )
-    .await
-    {
+    let (lrclib_res, netease_res) = tokio::join!(
+        lrclib_service::fetch_lyric(
+            client,
+            keyword.clone(),
+            duration,
+            artist.clone(),
+            album.clone(),
+            model,
+        ),
+        netease_service::fetch_lyric(client, keyword, duration, artist, album, model)
+    );
+
+    let (lrclib_lyric, lrclib_points) = match lrclib_res {
         Ok((lyric, points)) => (lyric, points),
         Err(e) => return Err(e),
     };
-    let (netease_lyric, netease_points) =
-        match netease_service::fetch_lyric(client, keyword, duration, artist, album, model).await {
-            Ok((lyric, points)) => (lyric, points),
-            Err(e) => return Err(e),
-        };
+
+    let (netease_lyric, netease_points) = match netease_res {
+        Ok((lyric, points)) => (lyric, points),
+        Err(e) => return Err(e),
+    };
 
     if lrclib_points >= netease_points {
         info!(
