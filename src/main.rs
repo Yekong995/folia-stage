@@ -1,6 +1,5 @@
 use std::sync::{Arc, OnceLock};
 
-use crate::lrclib::lrclib_service::fetch_lyric;
 use crate::model::e5_base::Embedder;
 use crate::structs::stage_structs::{CoverData, StageLyricsRequest};
 use folia_stage::*;
@@ -69,11 +68,11 @@ async fn start_service(
     while let Some(event) = stream.next().await {
         match event {
             MediaEvent::TrackChanged { player_name, track } => {
-                let lyric_source = fetch_lyric(
+                let lyric_source = auto_select_lyric(
                     &lyric_service_client,
                     track.title.clone(),
                     track.duration.map(|d| d.as_secs() as u64).unwrap_or(0),
-                    track.artist.clone().join(" "),
+                    track.artist.clone().join(", "),
                     track.album.clone().unwrap_or("".into()),
                     &model,
                 )
@@ -94,7 +93,7 @@ async fn start_service(
 
                 let req = StageLyricsRequest {
                     title: Some(track.title),
-                    artist: Some(track.artist.join(" ")),
+                    artist: Some(track.artist.join(", ")),
                     album: track.album,
                     duration_ms: track.duration.map(|d| d.as_millis() as u128),
                     cover,
