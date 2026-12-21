@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use crate::lrclib::lrclib_structs::StageNeteaseLyricSource;
 use serde::Serialize;
 
 /// Folia /stage/lyrics/clock 接口请求体
@@ -40,4 +39,40 @@ pub struct StageLyricsRequest {
     pub position_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+}
+
+/// StageAPI 约定歌词接受方式
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct StageNeteaseLyricSource {
+    #[serde(rename = "type")]
+    pub source_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yrc: Option<StageNeteaseLyricBranch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lrc: Option<StageNeteaseLyricBranch>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct StageNeteaseLyricBranch {
+    pub lyric: String,
+}
+
+impl StageNeteaseLyricSource {
+    pub fn from_yrc(lyric: String) -> Self {
+        Self {
+            source_type: "netease",
+            yrc: Some(StageNeteaseLyricBranch { lyric }),
+            lrc: None,
+        }
+    }
+
+    pub fn from_lrc(lyric: String) -> Self {
+        Self {
+            source_type: "netease",
+            yrc: None,
+            lrc: Some(StageNeteaseLyricBranch { lyric }),
+        }
+    }
 }
