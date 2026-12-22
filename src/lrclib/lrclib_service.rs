@@ -1,78 +1,39 @@
 use std::error::Error;
 
-use crate::cosine_similarity;
+use crate::error::error::LRCLib;
 use crate::lrclib::lrclib_structs::{LyricDetails, TrackDetails};
-use crate::model::e5_base::Embedder;
+use crate::model::e5_base::E5BaseInt8;
 use crate::structs::stage_structs::StageNeteaseLyricSource;
+use crate::{cosine_similarity, is_same_version, strip_significant_version};
 
 use reqwest::Client;
 use saphyr::{LoadableYamlNode, Yaml};
 use tracing::info;
+use zhconv::{Variant, zhconv};
 
 static URL: &str = "https://lrclib.net";
 
-/// 获得歌词，统一格式为 Navidrome Lyrics
-pub async fn fetch_lyric(
-    client: &Client,
-    keyword: String,
-    duration: u64,
-    artist: String,
-    album: String,
-    model: &Embedder,
-) -> Result<(StageNeteaseLyricSource, f32), Box<dyn Error>> {
-    let (id, points) = match search(&client, keyword, duration, artist, album, &model).await {
-        Ok((id, points)) => (id, points),
-        Err(e) => return Err(e),
-    };
-
-    let url = format!("{}/api/get/{}", URL, id);
-    let response = client.get(&url).send().await?;
-    if response.status() != 200 {
-        return Err(format!("LRCLib 获取歌词失败: {}", response.status()).into());
-    }
-    let lyrics: LyricDetails = response.json().await?;
-
-    if lyrics.instrumental {
-        return Err(format!("LRCLib 没有可用歌词: {}", lyrics.name).into());
-    }
-
-    // LRCLib 现在几乎每份歌词都包含 lyricsfile 因此不对其他变量进行解析
-    if let Some(lyricsfile) = lyrics.lyricsfile {
-        let lyric = match parse_yaml(lyricsfile) {
-            Ok(lyric) => lyric,
-            Err(e) => return Err(e),
-        };
-        let netease_lyric = StageNeteaseLyricSource::from_yrc(lyric);
-        info!("LRCLib 成功获取歌词");
-        return Ok((netease_lyric, points));
-    }
-    return Err(format!("LRCLib 没有可用同步或逐字歌词").into());
-}
-
-/// 从 LRCLib 查找匹配的歌曲数据
-///
-/// # Return
-///
-/// id: u128
+/// LRCLib 搜素歌词
 async fn search(
     client: &Client,
-    keyword: String,
-    duration: u64,
-    artist: String,
-    album: String,
-    model: &Embedder,
+    keyword: &str,
+    duration: u128,
+    artist: &str,
+    album: &str,
+    model: &E5BaseInt8,
 ) -> Result<(u64, f32), Box<dyn Error + Send + Sync>> {
+    let keyword = strip_significant_version(keyword); // 尽可能移除可能导致搜索命中率降低的单词
     let search_url = format!("{}{}{}", URL, "/api/v2/search?q=", keyword);
     let response = client.get(search_url).send().await?;
     info!("LRCLib 搜索中...");
 
     if response.status() != 200 {
-        return Err(format!("LRCLib 搜索失败: {}", response.status()).into());
+        Err(LRCLib::CodeError(response.status().into()))?
     }
 
     let mut arr: Vec<TrackDetails> = response.json().await?;
     if arr.is_empty() {
-        return Err(format!("LRCLib 不存在匹配的歌曲").into());
+        Err(LRCLib::MatchFailed)?
     }
 
     let len = arr.len().min(10);
@@ -110,12 +71,17 @@ async fn search(
         let mut points = 0.0f32;
 
         // 基础规则分
-        let diff_dur = track_dur.abs_diff(duration) as f32;
-        if diff_dur <= 5.0 {
-            points -= diff_dur; // 时间越接近扣越少
+        let diff_dur = track_dur.abs_diff(duration);
+        if diff_dur <= 5000 {
+            points -= (diff_dur / 10000) as f32; // 时间越接近扣越少
         }
         if track.has_word_sync {
+            points += 0.5;
+        }
+        if is_same_version(&keyword, &track.track_name) {
             points += 1.0;
+        } else {
+            points -= 1.5;
         }
 
         // 取出该 track 对应的 3 个向量
@@ -137,14 +103,53 @@ async fn search(
     Ok((arr.get(best_idx.unwrap()).unwrap().id.clone(), best_points))
 }
 
+/// LRCLib 获得歌词，统一格式为 Netease Lyrics
+pub async fn fetch_lyric(
+    client: &Client,
+    keyword: &str,
+    duration: u128,
+    artist: &str,
+    album: &str,
+    model: &E5BaseInt8,
+) -> Result<(StageNeteaseLyricSource, f32), Box<dyn Error + Send + Sync>> {
+    let (id, points) = match search(&client, keyword, duration, artist, album, &model).await {
+        Ok((id, points)) => (id, points),
+        Err(e) => return Err(e),
+    };
+
+    let url = format!("{}/api/get/{}", URL, id);
+    let response = client.get(&url).send().await?;
+    if response.status() != 200 {
+        Err(LRCLib::CodeError(response.status().into()))?
+    }
+    let lyrics: LyricDetails = response.json().await?;
+
+    if lyrics.instrumental {
+        Err(LRCLib::LyricsMissing(lyrics.name))?
+    }
+
+    // LRCLib 现在几乎每份歌词都包含 lyricsfile 因此不对其他变量进行解析
+    if let Some(lyricsfile) = lyrics.lyricsfile {
+        let lyric = match parse_yaml(lyricsfile) {
+            Ok(lyric) => lyric,
+            Err(e) => return Err(e),
+        };
+        let netease_lyric = StageNeteaseLyricSource::from_yrc(lyric);
+        info!("LRCLib 成功获取歌词");
+        return Ok((netease_lyric, points));
+    }
+
+    Err(LRCLib::WordsnLineMissing)?
+}
+
 /// 传入 YAML 进行解析并转换格式成网易格式歌词
-fn parse_yaml(data: String) -> Result<String, Box<dyn Error>> {
+fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
     let lyrics = Yaml::load_from_str(&data)?;
     let lyric = &lyrics[0];
 
     let lines = lyric["lines"].as_vec().unwrap();
     if lines.is_empty() {
-        return Err(format!("LRCLib 没有任何同步歌词").into());
+        Err(LRCLib::WordsnLineMissing)?
     }
 
     let mut structured_lrc: Vec<String> = Vec::new();
@@ -217,7 +222,7 @@ fn parse_yaml(data: String) -> Result<String, Box<dyn Error>> {
         structured_lrc.push(yrc_line);
     }
 
-    Ok(structured_lrc.join("\n"))
+    Ok(zhconv(&structured_lrc.join("\n"), Variant::ZhHans))
 }
 
 #[cfg(test)]
@@ -227,7 +232,7 @@ mod tests {
 
     use crate::{
         lrclib::lrclib_service::{fetch_lyric, parse_yaml, search},
-        model::e5_base::Embedder,
+        model::e5_base::E5BaseInt8,
     };
 
     #[tokio::test]
@@ -239,14 +244,14 @@ mod tests {
             .default_headers(header)
             .build()
             .unwrap();
-        let model = Embedder::new().unwrap();
+        let model = E5BaseInt8::new().unwrap();
         let keyword = "Where Did U Go (G.E.M. 重生版)"
             .replace(" ", "+")
             .to_string();
-        let duration: u64 = 4 * 60 + 42;
+        let duration = 4 * 60 + 42;
         let result = search(
             &client,
-            keyword,
+            &keyword,
             duration,
             "G.E.M.".into(),
             "I AM GLORIA".into(),
@@ -266,12 +271,12 @@ mod tests {
             .default_headers(header)
             .build()
             .unwrap();
-        let model = Embedder::new().unwrap();
+        let model = E5BaseInt8::new().unwrap();
         let keyword = "原来你什么都不要".to_string();
-        let duration: u64 = 3 * 60 + 43;
+        let duration = 3 * 60 + 43;
         let result = fetch_lyric(
             &client,
-            keyword,
+            &keyword,
             duration,
             "Stefanie Sun".into(),
             "自选集".into(),
