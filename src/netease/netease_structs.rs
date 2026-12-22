@@ -7,5 +7,5 @@ pub struct NeteaseTrackDetails {
     pub title: String,
     pub artist: String,
     pub album: String,
-    pub duration_ms: u64,
+    pub duration_ms: u128,
 }
