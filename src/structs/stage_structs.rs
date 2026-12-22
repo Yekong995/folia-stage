@@ -1,6 +1,14 @@
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// connection.json 内固定变量
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageApi {
+    pub base_url: String,
+    pub token: String,
+}
 
 /// Folia /stage/lyrics/clock 接口请求体
 #[derive(Serialize, Clone, Default)]
