@@ -8,25 +8,18 @@ pub mod structs;
 use std::error::Error;
 use std::fs::File;
 use std::io::BufReader;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use crate::error::error::*;
-use crate::global::global::{HARMLESS_AC, SIGNIFICANT_REGEX};
+use crate::global::global::{HARMLESS_AC, SIGNIFICANT_REGEX, STAGE_LYRICS_CLOCK};
 use crate::lrclib::lrclib_service;
 use crate::model::e5_base::E5BaseInt8;
 use crate::netease::netease_service;
-use crate::structs::stage_structs::{
-    StageApi, StageLyricsClockRequest, StageLyricsRequest, StageNeteaseLyricSource,
-};
+use crate::structs::stage_structs::{StageApi, StageLyricsClockRequest, StageNeteaseLyricSource};
 
-use arc_swap::ArcSwap;
 use dirs;
 use tracing::{error, info};
 use zhconv::{Variant, zhconv};
-
-/// StageLyricsClockRequest 全局变量锁
-pub static STAGE_LYRICS_CLOCK: LazyLock<ArcSwap<StageLyricsClockRequest>> =
-    LazyLock::new(|| ArcSwap::from_pointee(StageLyricsClockRequest::default()));
 
 /// 更新播放器状态和当前的时间校准 Folia 的内部时钟
 pub fn update_position(position_ms: u128, paused: bool) {
@@ -51,10 +44,6 @@ pub fn update_status(paused: bool) {
 pub fn get_stage_lyrics_clock() -> Arc<StageLyricsClockRequest> {
     STAGE_LYRICS_CLOCK.load_full()
 }
-
-/// StageLyricsSession 全局变量锁
-pub static STAGE_LYRICS_SESSION: LazyLock<ArcSwap<StageLyricsRequest>> =
-    LazyLock::new(|| ArcSwap::from_pointee(StageLyricsRequest::default()));
 
 /// 查询 Folia 生成的 connection.json 并自动返回接口信息
 pub fn get_stage_api() -> Result<(String, String), Box<dyn Error>> {
