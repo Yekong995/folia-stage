@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use crate::model::e5_base::Embedder;
+use crate::model::e5_base::E5BaseInt8;
 use crate::structs::stage_structs::{CoverData, StageLyricsRequest};
 use folia_stage::*;
 
@@ -20,7 +20,7 @@ static FOLIA_URL: OnceLock<String> = OnceLock::new();
 static FOLIA_TOKEN: OnceLock<String> = OnceLock::new();
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
     info!("尝试读取 connection.json");
     let (url, token) = match get_stage_api() {
@@ -32,8 +32,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     FOLIA_URL.set(url)?;
     FOLIA_TOKEN.set(format!("Bearer {}", token))?;
-    info!("初始化 multilingual-e5-base 模型 仅在 .cache 文件夹内容失踪时下载");
-    let model = Embedder::new()?;
+    info!("初始化 multilingual-e5-base 模型 若没有该模型请自行下载");
+    let model = E5BaseInt8::new()?;
 
     let mut folia_header = HeaderMap::new();
     folia_header.insert("Authorization", FOLIA_TOKEN.get().unwrap().parse().unwrap());
@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn start_service(
     client: &Client,
-    model: &Embedder,
+    model: &E5BaseInt8,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
     let mut header = HeaderMap::new();
@@ -76,10 +76,10 @@ async fn start_service(
 
                 let lyric_source = auto_select_lyric(
                     &lyric_service_client,
-                    track.title.clone(),
-                    track.duration.map(|d| d.as_secs() as u64).unwrap_or(0),
-                    track.artist.clone().join(", "),
-                    track.album.clone().unwrap_or("".into()),
+                    &track.title,
+                    track.duration.map(|d| d.as_millis()).unwrap_or(0),
+                    &track.artist.join(", "),
+                    &track.album.clone().unwrap_or("".into()),
                     &model,
                 )
                 .await
@@ -101,7 +101,7 @@ async fn start_service(
                     title: Some(track.title),
                     artist: Some(track.artist.join(", ")),
                     album: track.album,
-                    duration_ms: track.duration.map(|d| d.as_millis() as u128),
+                    duration_ms: track.duration.map(|d| d.as_millis()),
                     cover,
                     lyric_source: lyric_source,
                     position_ms: Some(0),
