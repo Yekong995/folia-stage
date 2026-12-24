@@ -51,3 +51,27 @@ pub enum LRCLib {
     #[error("LRCLib 没有可用的逐字或逐行歌词")]
     WordsnLineMissing,
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum QQ {
+    #[error("QQ 不存在此歌曲的信息")]
+    TrackMissing,
+
+    #[error("QQ 搜索错误")]
+    SearchFailed,
+
+    #[error("valid_indices is empty")]
+    IndicesEmpty,
+
+    #[error("QQ 没有匹配歌曲信息")]
+    MatchedFailed,
+
+    #[error("QQ 抓取歌词出错")]
+    FetchFailed,
+
+    #[error("QQ 解码出错")]
+    DecryptFailed,
+
+    #[error("QQ 匹配的歌曲没有歌词")]
+    LyricMissing,
+}

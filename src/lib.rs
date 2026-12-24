@@ -3,6 +3,7 @@ pub mod global;
 pub mod lrclib;
 pub mod model;
 pub mod netease;
+pub mod qq;
 pub mod structs;
 
 use std::error::Error;
@@ -15,6 +16,7 @@ use crate::global::global::{HARMLESS_AC, SIGNIFICANT_REGEX, STAGE_LYRICS_CLOCK};
 use crate::lrclib::lrclib_service;
 use crate::model::e5_base::E5BaseInt8;
 use crate::netease::netease_service;
+use crate::qq::qq_service;
 use crate::structs::stage_structs::{StageApi, StageLyricsClockRequest, StageNeteaseLyricSource};
 
 use dirs;
@@ -61,6 +63,15 @@ pub fn get_stage_api() -> Result<(String, String), Box<dyn Error>> {
     Ok((stage_api.base_url, stage_api.token))
 }
 
+/// 计算余弦相似度
+///
+/// # Output
+///
+/// f32
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
 /// 自动选择分数最高的歌词返回
 /// 相同则先选择 LRCLib
 pub async fn auto_select_lyric(
@@ -72,29 +83,33 @@ pub async fn auto_select_lyric(
     model: &E5BaseInt8,
 ) -> Result<StageNeteaseLyricSource, Box<dyn Error + Send + Sync>> {
     let keyword = &zhconv(keyword, Variant::ZhHans);
-    let (lrclib_res, netease_res) = tokio::join!(
-        lrclib_service::fetch_lyric(client, keyword, duration, artist, album, model,),
-        netease_service::fetch_lyric(client, keyword, duration, artist, album, model)
+    let (lrclib_res, netease_res, qq_res) = tokio::join!(
+        lrclib_service::fetch_lyric(client, keyword, duration, artist, album, model),
+        netease_service::fetch_lyric(client, keyword, duration, artist, album, model),
+        qq_service::fetch_lyric(client, keyword, duration, artist, album, model)
     );
 
     let mut errors = Vec::new();
 
-    let best_lyric = [("netease", netease_res), ("lrclib", lrclib_res)]
-        .into_iter()
-        .filter_map(|(source, res)| match res {
-            Ok((lyric, points)) => {
-                info!("{source} 命中，points: {points:.2}"); // 可选：打印所有成功源的分数方便对比
-                Some((source, lyric, points))
-            }
-            Err(e) => {
-                error!("{source} failed: {e}");
-                errors.push((source, e));
-                None
-            }
-        })
-        // max_by 遇到相等时会选后者；这里用 reverse 语义，或直接在数组里先放 netease 再放 lrclib，
-        // 这样分数相同时就能保留靠后的 lrclib
-        .max_by(|(_, _, p1), (_, _, p2)| p1.total_cmp(p2));
+    let best_lyric = [
+        ("netease", netease_res),
+        ("lrclib", lrclib_res),
+        ("qq", qq_res),
+    ]
+    .into_iter()
+    .filter_map(|(source, res)| match res {
+        Ok((lyric, points)) => {
+            info!("{source} 命中，points: {points:.2}"); // 可选：打印所有成功源的分数方便对比
+            Some((source, lyric, points))
+        }
+        Err(e) => {
+            error!("{source} failed: {e}");
+            errors.push((source, e));
+            None
+        }
+    })
+    .filter(|(_, _, points)| points.is_finite() && *points > 0.0)
+    .max_by(|(_, _, p1), (_, _, p2)| p1.total_cmp(p2));
 
     if let Some((source, lyric, points)) = best_lyric {
         info!("最终选择来源: {source}, points: {points:.2}");
@@ -107,15 +122,6 @@ pub async fn auto_select_lyric(
             .join("; ");
         Err(LyricError::AllSourcesFailed(details).into())
     }
-}
-
-/// 计算余弦相似度
-///
-/// # Output
-///
-/// f32
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
 /// 从标题中剔除无害词
@@ -166,12 +172,87 @@ pub fn is_same_version(title_a: &str, title_b: &str) -> bool {
 }
 
 #[cfg(test)]
-mod test {
-    use crate::strip_significant_version;
+mod version_score_tests {
+    use super::global::scoring::{version_score, version_tags};
+
+    fn score(target: &str, candidate: &str) -> f32 {
+        version_score(&version_tags(target), &version_tags(candidate))
+    }
+
+    fn assert_score(target: &str, candidate: &str, expected: f32) {
+        let actual = score(target, candidate);
+
+        assert!(
+            (actual - expected).abs() < 0.0001,
+            "target={target}, candidate={candidate}, expected={expected}, actual={actual}"
+        );
+    }
 
     #[test]
-    fn extract_version_tag() {
-        let a = strip_significant_version("好不容易（《华灯初上》 片尾曲）");
-        println!("{:?}", a);
+    fn no_version_tags() {
+        assert_score("兰亭序", "兰亭序", 0.0);
+        assert_score("兰亭序", "晴天", 0.0);
+    }
+
+    #[test]
+    fn same_explicit_version() {
+        assert_score("兰亭序 (Live)", "兰亭序 (Live)", 1.0);
+        assert_score("兰亭序 (Live)", "兰亭序 (现场版)", 1.0);
+        assert_score("兰亭序 (Live)", "兰亭序 (Live Version)", 1.0);
+    }
+
+    #[test]
+    fn different_version() {
+        assert_score("兰亭序", "兰亭序 (Live)", -1.8);
+        assert_score("兰亭序", "兰亭序 (Remix)", -2.0);
+        assert_score("兰亭序", "兰亭序 (Demo)", -1.8);
+        assert_score("兰亭序", "兰亭序 (女生版)", -1.2);
+    }
+
+    #[test]
+    fn instrumental_version() {
+        assert_score("兰亭序", "兰亭序 (伴奏)", -4.0);
+        assert_score("兰亭序", "兰亭序 (Instrumental)", -4.0);
+        assert_score("兰亭序 (伴奏)", "兰亭序 (Instrumental)", 1.0);
+    }
+
+    #[test]
+    fn remaster_version() {
+        assert_score("兰亭序", "兰亭序 (Remastered)", -0.2);
+        assert_score("兰亭序 (重制版)", "兰亭序 (Remastered)", 1.0);
+    }
+
+    #[test]
+    fn speed_version() {
+        assert_score("兰亭序", "兰亭序 (加速版)", -2.5);
+        assert_score("兰亭序", "兰亭序 (0.8x)", -2.5);
+        assert_score("兰亭序 (0.8x)", "兰亭序 (0.8倍速)", 1.0);
+        assert_score("兰亭序 (0.8x)", "兰亭序 (1.5x)", -4.0);
+    }
+
+    #[test]
+    fn language_version() {
+        assert_score("兰亭序", "兰亭序 (粤语版)", -3.0);
+        assert_score("兰亭序 (国语版)", "兰亭序 (粤语版)", -4.0);
+    }
+
+    #[test]
+    fn partial_version_match() {
+        assert_score("兰亭序 (Live)", "兰亭序 (Live Remix)", -2.0);
+    }
+
+    #[test]
+    fn version_conflict() {
+        assert_score("兰亭序 (Live)", "兰亭序 (Remix)", -3.8);
+    }
+
+    #[test]
+    fn maximum_penalty() {
+        assert_score("兰亭序 (Live)", "兰亭序 (Remix 伴奏)", -4.0);
+    }
+
+    #[test]
+    fn duplicate_tags() {
+        assert_score("兰亭序 (Live)", "兰亭序 (Live 现场版)", 1.0);
     }
 }

@@ -1,4 +1,5 @@
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::model::e5_base::E5BaseInt8;
 use crate::structs::stage_structs::{CoverData, StageLyricsRequest};
@@ -6,8 +7,9 @@ use folia_stage::*;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use nowhear::Track;
 use nowhear::types::PlaybackState::*;
-use nowhear::{MediaEvent, MediaSource, MediaSourceBuilder};
+use nowhear::{Artwork, MediaEvent, MediaSource, MediaSourceBuilder};
 use reqwest::Client;
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
@@ -65,13 +67,20 @@ async fn start_service(
     let source = MediaSourceBuilder::new().build().await?;
     let mut stream = source.event_stream().await?;
 
+    let mut player_lock = PlayerLock::default();
+
     while let Some(event) = stream.next().await {
+        let Some(event) = player_lock.handle(event) else {
+            continue;
+        };
+
         match event {
             MediaEvent::TrackChanged { player_name, track } => {
                 info!(
-                    "当前播放 | 歌名: {} 歌手: {}",
-                    track.title.clone(),
-                    track.artist.clone().join(", ")
+                    "当前播放 | 播放器: {} 歌名: {} 歌手: {}",
+                    player_name,
+                    track.title,
+                    track.artist.join(", ")
                 );
 
                 let lyric_source = auto_select_lyric(
@@ -86,14 +95,20 @@ async fn start_service(
                 .inspect_err(|e| error!("{e}"))
                 .ok();
 
-                let cover = track.artwork.and_then(|artwork| {
-                    artwork.as_bytes().map(|bytes| {
-                        Arc::new(CoverData {
-                            mime_type: "image/png".to_string(),
-                            data: STANDARD.encode(bytes),
-                        })
-                    })
-                });
+                let (cover_url, cover) = match track.artwork {
+                    Some(Artwork::Url { url }) => (Some(url), None),
+
+                    Some(Artwork::Bytes { mime, data }) => {
+                        let cover = CoverData {
+                            mime_type: mime.unwrap_or_else(|| "image/jpeg".into()),
+                            data: STANDARD.encode(data.as_ref()),
+                        };
+
+                        (None, Some(cover))
+                    }
+
+                    None => (None, None),
+                };
 
                 let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/lyrics");
 
@@ -102,7 +117,8 @@ async fn start_service(
                     artist: Some(track.artist.join(", ")),
                     album: track.album,
                     duration_ms: track.duration.map(|d| d.as_millis()),
-                    cover,
+                    cover_url: cover_url,
+                    cover: cover,
                     lyric_source: lyric_source,
                     position_ms: Some(0),
                     paused: Some(false),
@@ -117,7 +133,10 @@ async fn start_service(
                 }
             }
 
-            MediaEvent::StateChanged { player_name, state } => match state {
+            MediaEvent::StateChanged {
+                player_name: _,
+                state,
+            } => match state {
                 Playing => {
                     let clock_url =
                         format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/lyrics/clock");
@@ -146,12 +165,15 @@ async fn start_service(
                 }
                 Stopped => {
                     let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/state");
-                    client.delete(url).send().await?;
+                    match client.delete(url).send().await {
+                        Ok(_) => std::process::exit(0),
+                        Err(_) => std::process::exit(0),
+                    }
                 }
             },
 
             MediaEvent::PositionChanged {
-                player_name,
+                player_name: _,
                 position,
             } => {
                 let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/lyrics/clock");
@@ -173,4 +195,107 @@ async fn start_service(
     }
 
     Ok(())
+}
+
+/// 不应该被搜寻的播放器
+fn should_ignore_player(player_name: &str) -> bool {
+    player_name.eq_ignore_ascii_case("top.izuna.foliamajor")
+}
+
+#[derive(Default)]
+struct PlayerLock {
+    active: Option<String>,
+    tracks: HashMap<String, Track>,
+}
+
+impl PlayerLock {
+    fn handle(&mut self, event: MediaEvent) -> Option<MediaEvent> {
+        let player_name = match &event {
+            MediaEvent::TrackChanged { player_name, .. }
+            | MediaEvent::StateChanged { player_name, .. }
+            | MediaEvent::PositionChanged { player_name, .. }
+            | MediaEvent::PlayerRemoved { player_name } => player_name,
+            _ => return None,
+        };
+
+        if should_ignore_player(player_name) {
+            return None;
+        }
+
+        let is_active = self.active.as_deref() == Some(player_name.as_str());
+
+        match event {
+            MediaEvent::TrackChanged { player_name, track } => {
+                // nowhear 可能先发送 TrackChanged，再发送 Playing
+                self.tracks.insert(player_name.clone(), track.clone());
+
+                if !is_active {
+                    return None;
+                }
+
+                Some(MediaEvent::TrackChanged { player_name, track })
+            }
+
+            MediaEvent::StateChanged {
+                player_name,
+                state: Playing,
+            } => {
+                if self.active.is_none() {
+                    info!("锁定播放器: {}", player_name);
+
+                    self.active = Some(player_name.clone());
+
+                    if let Some(track) = self.tracks.get(&player_name).cloned() {
+                        return Some(MediaEvent::TrackChanged { player_name, track });
+                    }
+                } else if !is_active {
+                    return None;
+                }
+
+                Some(MediaEvent::StateChanged {
+                    player_name,
+                    state: Playing,
+                })
+            }
+
+            MediaEvent::StateChanged {
+                player_name,
+                state: Stopped,
+            } => {
+                if !is_active {
+                    return None;
+                }
+
+                info!("释放播放器: {}", player_name);
+
+                self.active = None;
+
+                Some(MediaEvent::StateChanged {
+                    player_name,
+                    state: Stopped,
+                })
+            }
+
+            MediaEvent::PlayerRemoved { player_name } => {
+                self.tracks.remove(&player_name);
+
+                if !is_active {
+                    return None;
+                }
+
+                info!("播放器已退出，释放锁定: {}", player_name);
+
+                self.active = None;
+
+                Some(MediaEvent::StateChanged {
+                    player_name,
+                    state: Stopped,
+                })
+            }
+
+            event if is_active => Some(event),
+
+            _ => None,
+        }
+    }
 }

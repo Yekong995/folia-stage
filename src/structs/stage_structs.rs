@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 
 /// connection.json 内固定变量
@@ -8,6 +6,14 @@ use serde::{Deserialize, Serialize};
 pub struct StageApi {
     pub base_url: String,
     pub token: String,
+}
+
+/// Folia Cover 处理
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverData {
+    pub mime_type: String,
+    pub data: String,
 }
 
 /// Folia /stage/lyrics/clock 接口请求体
@@ -21,13 +27,7 @@ pub struct StageLyricsClockRequest {
     duration_ms: Option<u128>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct CoverData {
-    pub mime_type: String,
-    pub data: String,
-}
-
+/// Folia /stage/lyrics 接口请求体
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StageLyricsRequest {
@@ -42,7 +42,9 @@ pub struct StageLyricsRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cover: Option<Arc<CoverData>>,
+    pub cover_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<CoverData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]

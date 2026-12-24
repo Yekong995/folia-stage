@@ -1,19 +1,32 @@
+use std::borrow::Cow;
 use std::error::Error;
+use std::sync::LazyLock;
 
 use crate::error::error::LRCLib;
+use crate::global::global::{
+    ALBUM_WEIGHT, ARTIST_WEIGHT, DURATION_SCALE, MAX_DURATION_PENALTY, TITLE_WEIGHT,
+};
+use crate::global::scoring::{version_score, version_tags};
 use crate::lrclib::lrclib_structs::{LyricDetails, TrackDetails};
 use crate::model::e5_base::E5BaseInt8;
 use crate::structs::stage_structs::StageNeteaseLyricSource;
-use crate::{cosine_similarity, is_same_version, strip_significant_version};
+use crate::{cosine_similarity, strip_significant_version};
 
+use regex::Regex;
 use reqwest::Client;
 use saphyr::{LoadableYamlNode, Yaml};
 use tracing::info;
 use zhconv::{Variant, zhconv};
 
 static URL: &str = "https://lrclib.net";
+static PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{P}+").unwrap());
 
-/// LRCLib 搜素歌词
+/// 移除歌词中的 Unicode 标点符号，保留原始空格
+fn clean_lyric_text(text: &str) -> Cow<'_, str> {
+    PUNCTUATION.replace_all(text, "")
+}
+
+/// LRCLib 搜索歌词
 async fn search(
     client: &Client,
     keyword: &str,
@@ -22,85 +35,116 @@ async fn search(
     album: &str,
     model: &E5BaseInt8,
 ) -> Result<(u64, f32), Box<dyn Error + Send + Sync>> {
-    let keyword = strip_significant_version(keyword); // 尽可能移除可能导致搜索命中率降低的单词
-    let search_url = format!("{}{}{}", URL, "/api/v2/search?q=", keyword);
-    let response = client.get(search_url).send().await?;
     info!("LRCLib 搜索中...");
 
+    // 搜索使用清洗后的关键词，评分保留原始标题的版本信息
+    let search_keyword = strip_significant_version(keyword);
+
+    let mut search_url = reqwest::Url::parse(&format!("{URL}/api/v2/search"))?;
+    search_url
+        .query_pairs_mut()
+        .append_pair("q", &search_keyword);
+
+    let response = client.get(search_url).send().await?;
+
     if response.status() != 200 {
-        Err(LRCLib::CodeError(response.status().into()))?
+        return Err(LRCLib::CodeError(response.status().as_u16()).into());
     }
 
-    let mut arr: Vec<TrackDetails> = response.json().await?;
-    if arr.is_empty() {
+    let arr: Vec<TrackDetails> = response.json().await?;
+
+    let tracks: Vec<(TrackDetails, u128)> = arr
+        .into_iter()
+        .take(10)
+        .filter_map(|track| {
+            let duration_ms = track.duration?;
+
+            if track.id == 0 || duration_ms == 0 || track.track_name.trim().is_empty() {
+                return None;
+            }
+
+            Some((track, duration_ms))
+        })
+        .collect();
+
+    if tracks.is_empty() {
         Err(LRCLib::MatchFailed)?
     }
 
-    let len = arr.len().min(10);
-    let arr = &mut arr[..len]; // To avoid arr size smaller than expected
+    info!("LRCLib 开始计算相似度");
 
-    let mut texts = Vec::with_capacity(3 + arr.len() * 3);
-    texts.push(format!("query: {}", keyword));
-    texts.push(format!("query: {}", artist));
-    texts.push(format!("query: {}", album));
+    let mut texts = Vec::with_capacity((tracks.len() + 1) * 3);
 
-    let mut valid_indices = Vec::new();
-    for (idx, track) in arr.iter().enumerate() {
-        if track.duration.is_some() {
-            texts.push(format!("query: {}", track.track_name));
-            texts.push(format!("query: {}", track.artist_name));
-            texts.push(format!("query: {}", track.album_name));
-            valid_indices.push(idx);
-        }
+    texts.push(format!("query: {keyword}"));
+    texts.push(format!("query: {artist}"));
+    texts.push(format!("query: {album}"));
+
+    for (track, _) in &tracks {
+        texts.push(format!("query: {}", track.track_name));
+        texts.push(format!("query: {}", track.artist_name));
+        texts.push(format!("query: {}", track.album_name));
     }
 
-    info!("LRCLib 开始计算相似度");
     let vectors = model.embed_async(texts).await?;
 
-    let target_kw_vec = &vectors[0];
-    let target_artist_vec = &vectors[1];
-    let target_album_vec = &vectors[2];
+    if vectors.len() != (tracks.len() + 1) * 3 {
+        Err(LRCLib::MatchFailed)?
+    }
 
-    // 计算每条 track 的总分，找出最高分
+    let (target, candidates) = vectors.split_at(3);
+
     let mut best_points = 0.0f32;
-    let mut best_idx = None;
+    let mut best_id = None;
 
-    for (i, &track_idx) in valid_indices.iter().enumerate() {
-        let track = &arr[track_idx];
-        let track_dur = track.duration.unwrap();
-        let mut points = 0.0f32;
+    let has_artist = !artist.trim().is_empty();
+    let has_album = !album.trim().is_empty();
 
-        // 基础规则分
-        let diff_dur = track_dur.abs_diff(duration);
-        if diff_dur <= 5000 {
-            points -= (diff_dur / 10000) as f32; // 时间越接近扣越少
-        }
-        if track.has_word_sync {
-            points += 0.5;
-        }
-        if is_same_version(&keyword, &track.track_name) {
-            points += 1.0;
+    let target_tags = version_tags(keyword);
+
+    for ((track, duration_ms), vecs) in tracks.iter().zip(candidates.chunks_exact(3)) {
+        let candidate_tags = version_tags(&track.track_name);
+
+        let version_points = version_score(&target_tags, &candidate_tags);
+
+        let duration_penalty = if duration > 0 {
+            (duration_ms.abs_diff(duration) as f32 / DURATION_SCALE).min(MAX_DURATION_PENALTY)
         } else {
-            points -= 1.5;
-        }
+            0.0
+        };
 
-        // 取出该 track 对应的 3 个向量
-        let base = 3 + i * 3;
-        let kw_sim = cosine_similarity(target_kw_vec, &vectors[base]);
-        let artist_sim = cosine_similarity(target_artist_vec, &vectors[base + 1]);
-        let album_sim = cosine_similarity(target_album_vec, &vectors[base + 2]);
+        let kw_sim = cosine_similarity(&target[0], &vecs[0]);
 
-        // 语义分：可以按权重累加（歌名权重最高，歌手次之，专辑作为加分项）
-        // 或者直接用加权连续分替代阈值：
-        points += kw_sim * 3.0 + artist_sim * 2.0 + album_sim * 1.0;
+        let artist_sim = if has_artist && !track.artist_name.trim().is_empty() {
+            cosine_similarity(&target[1], &vecs[1])
+        } else {
+            0.0
+        };
+
+        let album_sim = if has_album && !track.album_name.trim().is_empty() {
+            cosine_similarity(&target[2], &vecs[2])
+        } else {
+            0.0
+        };
+
+        let semantic_points =
+            kw_sim * TITLE_WEIGHT + artist_sim * ARTIST_WEIGHT + album_sim * ALBUM_WEIGHT;
+
+        // LRCLib 在搜索阶段即可判断是否存在逐字歌词
+        let word_sync_bonus = if track.has_word_sync { 0.5 } else { 0.0 };
+
+        let points = semantic_points + version_points + word_sync_bonus - duration_penalty;
 
         if points > best_points {
             best_points = points;
-            best_idx = Some(track_idx);
+            best_id = Some(track.id);
         }
     }
 
-    Ok((arr.get(best_idx.unwrap()).unwrap().id.clone(), best_points))
+    let best_id = best_id.ok_or(LRCLib::MatchFailed)?;
+
+    info!("LRCLib 歌曲搜索完成");
+
+    Ok((best_id, best_points))
 }
 
 /// LRCLib 获得歌词，统一格式为 Netease Lyrics
@@ -195,6 +239,12 @@ fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
                     .as_mapping_get("text")
                     .and_then(|t| t.as_str())
                     .unwrap_or("");
+                let w_text = clean_lyric_text(w_text);
+
+                if w_text.is_empty() {
+                    continue;
+                }
+
                 let w_start = w
                     .as_mapping_get("start_ms")
                     .and_then(|ms| ms.as_integer())
@@ -214,8 +264,12 @@ fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
                 .as_mapping_get("text")
                 .and_then(|t| t.as_str())
                 .unwrap_or("");
-            // 补回缺失的 `,0`，与上面的 YRC 词元格式保持一致
-            yrc_line.push_str(&format!("({},{},0){}", start_ms, line_dur, text));
+
+            let text = clean_lyric_text(text);
+
+            if !text.is_empty() {
+                yrc_line.push_str(&format!("({},{},0){}", start_ms, line_dur, text));
+            }
         }
 
         last_end_ms = Some(line_end);
@@ -245,10 +299,8 @@ mod tests {
             .build()
             .unwrap();
         let model = E5BaseInt8::new().unwrap();
-        let keyword = "Where Did U Go (G.E.M. 重生版)"
-            .replace(" ", "+")
-            .to_string();
-        let duration = 4 * 60 + 42;
+        let keyword = "Where Did U Go (G.E.M. 重生版)".to_string();
+        let duration = (4 * 60 + 42) * 1000;
         let result = search(
             &client,
             &keyword,
@@ -273,7 +325,7 @@ mod tests {
             .unwrap();
         let model = E5BaseInt8::new().unwrap();
         let keyword = "原来你什么都不要".to_string();
-        let duration = 3 * 60 + 43;
+        let duration = (3 * 60 + 43) * 1000;
         let result = fetch_lyric(
             &client,
             &keyword,

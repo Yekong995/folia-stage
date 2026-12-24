@@ -5,14 +5,18 @@ use reqwest::Client;
 use serde_json::Value;
 use tracing::info;
 
-use crate::error::error::Netease::{self, EapiRequestFailed};
+use crate::error::error::Netease;
+use crate::global::global::{
+    ALBUM_WEIGHT, ARTIST_WEIGHT, DURATION_SCALE, MAX_DURATION_PENALTY, TITLE_WEIGHT,
+};
+use crate::global::scoring::{version_score, version_tags};
 use crate::model::e5_base::E5BaseInt8;
 use crate::netease::eapi::*;
 use crate::netease::netease_structs::NeteaseTrackDetails;
 use crate::structs::stage_structs::StageNeteaseLyricSource;
-use crate::{cosine_similarity, is_same_version, strip_significant_version};
+use crate::{cosine_similarity, strip_significant_version};
 
-/// Netease 搜索歌词
+/// Netease 搜索歌曲元数据
 async fn search(
     client: &Client,
     keyword: &str,
@@ -22,13 +26,16 @@ async fn search(
     model: &E5BaseInt8,
 ) -> Result<(u64, f32), Box<dyn Error + Send + Sync>> {
     if artist.contains("周杰伦") || artist.contains("Jay Chou") || artist.contains("周杰倫") {
-        Err(Netease::NeteaseArtistError)?
+        return Err(Netease::NeteaseArtistError.into());
     }
+
     info!("Netease 搜索中...");
-    let keyword = strip_significant_version(&keyword); // 尽可能移除可能导致搜索命中率降低的单词
+
+    // 搜索使用清洗后的关键词，匹配时保留原始标题中的版本信息
+    let search_keyword = strip_significant_version(keyword);
 
     let mut data = HashMap::new();
-    data.insert("s".into(), keyword.clone());
+    data.insert("s".into(), search_keyword);
     data.insert("limit".into(), "10".into());
     data.insert("offset".into(), "0".into());
     data.insert("type".into(), "1".into());
@@ -41,121 +48,129 @@ async fn search(
         .map_err(|e| Netease::EapiRequestFailed(e.to_string()))?;
 
     let json_data: Value = serde_json::from_str(&response)?;
-    if json_data.get("code").and_then(Value::as_i64) != Some(200) {
-        Err(Netease::NeteaseSearchFailed(response))?
+
+    if json_data["code"] != 200 {
+        return Err(Netease::NeteaseSearchFailed(response).into());
     }
 
-    let mut track_details: Vec<NeteaseTrackDetails> = Vec::new();
-    let Some(song_lists) = json_data
-        .get("result")
-        .and_then(|v| v.get("songs"))
-        .and_then(Value::as_array)
-    else {
-        Err(Netease::NeteaseMatchFailed)?
-    };
+    let song_lists = json_data["result"]["songs"]
+        .as_array()
+        .ok_or(Netease::NeteaseMatchFailed)?;
 
-    for song in song_lists.iter().take(10) {
-        let title = song
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("未知歌曲");
-        let nartist = song
-            .get("artists")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| a.get("name").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+    let tracks: Vec<NeteaseTrackDetails> = song_lists
+        .iter()
+        .take(10)
+        .filter_map(|song| {
+            let id = song["id"].as_u64()?;
+            let duration_ms = song["duration"].as_u64()? as u128;
+            let title = song["name"].as_str()?.trim();
+
+            if id == 0 || duration_ms == 0 || title.is_empty() {
+                return None;
+            }
+
+            let artist = song["artists"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a["name"].as_str())
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+
+            let album = song["album"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+
+            Some(NeteaseTrackDetails {
+                id,
+                title: title.to_owned(),
+                artist,
+                album,
+                duration_ms,
             })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "未知艺术家".to_string());
-        let nalbum = song
-            .get("album")
-            .and_then(|k| k.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("未知专辑");
-        let nduration = song.get("duration").and_then(Value::as_u64);
-        let id = song.get("id").and_then(Value::as_u64);
+        })
+        .collect();
 
-        track_details.push(NeteaseTrackDetails {
-            id: id.unwrap_or_default(),
-            title: title.to_string(),
-            artist: nartist,
-            album: nalbum.to_string(),
-            duration_ms: nduration.unwrap_or_default() as u128,
-        });
-    }
-
-    let mut texts = Vec::with_capacity(3 + track_details.len() * 3);
-    texts.push(format!("query: {}", keyword));
-    texts.push(format!("query: {}", artist));
-    texts.push(format!("query: {}", album));
-
-    let mut valid_indices = Vec::new();
-    for (idx, track) in track_details.iter().enumerate() {
-        // 只有时长大于 0 才视为有效数据（等价于原来的 track.duration.is_some()）
-        if track.duration_ms > 0 {
-            texts.push(format!("query: {}", track.title));
-            texts.push(format!("query: {}", track.artist));
-            texts.push(format!("query: {}", track.album));
-            valid_indices.push(idx);
-        }
-    }
-
-    if valid_indices.is_empty() {
-        Err(Netease::IndicesEmpty)?
+    if tracks.is_empty() {
+        return Err(Netease::IndicesEmpty.into());
     }
 
     info!("Netease 开始计算相似度");
+
+    let mut texts = Vec::with_capacity((tracks.len() + 1) * 3);
+
+    texts.push(format!("query: {keyword}"));
+    texts.push(format!("query: {artist}"));
+    texts.push(format!("query: {album}"));
+
+    for track in &tracks {
+        texts.push(format!("query: {}", track.title));
+        texts.push(format!("query: {}", track.artist));
+        texts.push(format!("query: {}", track.album));
+    }
+
     let vectors = model.embed_async(texts).await?;
 
-    let target_kw_vec = &vectors[0];
-    let target_artist_vec = &vectors[1];
-    let target_album_vec = &vectors[2];
+    if vectors.len() != (tracks.len() + 1) * 3 {
+        return Err(Netease::NeteaseMatchFailed.into());
+    }
 
-    // 计算每条 track 的总分，找出最高分
+    let (target, candidates) = vectors.split_at(3);
+
     let mut best_points = 0.0f32;
-    let mut best_idx = None;
+    let mut best_id = None;
 
-    for (i, &track_idx) in valid_indices.iter().enumerate() {
-        let track = &track_details[track_idx];
-        let mut points = 0.0f32;
+    let has_artist = !artist.trim().is_empty();
+    let has_album = !album.trim().is_empty();
 
-        // 基础规则分：注意网易云是毫秒，这里除以 1000 转为秒再与目标 duration 比较
-        // （如果你传入的 duration 也是毫秒，请改成 track.duration_ms.abs_diff(duration) <= 5000）
-        let diff_dur = track.duration_ms.abs_diff(duration);
-        if diff_dur <= 5000 {
-            points -= (diff_dur / 10000) as f32; // 时间越接近扣越少
-        }
-        if is_same_version(&keyword, &track.title) {
-            points += 1.0;
+    let target_tags = version_tags(keyword);
+
+    for (track, vecs) in tracks.iter().zip(candidates.chunks_exact(3)) {
+        let candidate_tags = version_tags(&track.title);
+
+        let version_points = version_score(&target_tags, &candidate_tags);
+
+        let duration_penalty = if duration > 0 {
+            (track.duration_ms.abs_diff(duration) as f32 / DURATION_SCALE).min(MAX_DURATION_PENALTY)
         } else {
-            points -= 1.5;
-        }
+            0.0
+        };
 
-        // 取出该 track 对应的 3 个向量
-        let base = 3 + i * 3;
-        let kw_sim = cosine_similarity(target_kw_vec, &vectors[base]);
-        let artist_sim = cosine_similarity(target_artist_vec, &vectors[base + 1]);
-        let album_sim = cosine_similarity(target_album_vec, &vectors[base + 2]);
+        let kw_sim = cosine_similarity(&target[0], &vecs[0]);
 
-        // 语义分：按权重累加（歌名权重最高，歌手次之，专辑作为加分项）
-        points += kw_sim * 3.0 + artist_sim * 2.0 + album_sim * 1.0;
+        let artist_sim = if has_artist && !track.artist.trim().is_empty() {
+            cosine_similarity(&target[1], &vecs[1])
+        } else {
+            0.0
+        };
+
+        let album_sim = if has_album && !track.album.trim().is_empty() {
+            cosine_similarity(&target[2], &vecs[2])
+        } else {
+            0.0
+        };
+
+        let semantic_points =
+            kw_sim * TITLE_WEIGHT + artist_sim * ARTIST_WEIGHT + album_sim * ALBUM_WEIGHT;
+
+        let points = semantic_points + version_points - duration_penalty;
 
         if points > best_points {
             best_points = points;
-            best_idx = Some(track_idx);
+            best_id = Some(track.id);
         }
     }
 
-    // 取出得分最高的歌曲
-    if let Some(idx) = best_idx {
-        let best_track = &track_details[idx];
-        return Ok((best_track.id, best_points));
-    }
+    let best_id = best_id.ok_or(Netease::NeteaseMatchFailed)?;
 
-    Err(Netease::NeteaseMatchFailed)?
+    info!("Netease 歌曲搜索完成");
+
+    Ok((best_id, best_points))
 }
 
 /// Netease 抓取歌词
@@ -188,7 +203,7 @@ pub async fn fetch_lyric(
     let response = eapi_client
         .post("https://interface3.music.163.com/eapi/song/lyric/v1", data)
         .await
-        .map_err(|e| EapiRequestFailed(e.to_string()))?;
+        .map_err(|e| Netease::EapiRequestFailed(e.to_string()))?;
 
     let json_data: Value = serde_json::from_str(&response)?;
     if json_data.get("code").and_then(Value::as_i64) != Some(200) {
@@ -236,6 +251,8 @@ mod tests {
 
     use std::error::Error;
 
+    use tracing::Level;
+
     use crate::{
         model::e5_base::E5BaseInt8, netease::netease_service::fetch_lyric,
         netease::netease_service::search,
@@ -243,12 +260,13 @@ mod tests {
 
     #[tokio::test]
     async fn netease_search_test() -> Result<(), Box<dyn Error + Send + Sync>> {
+        tracing_subscriber::fmt()
+            .with_max_level(Level::DEBUG)
+            .init();
         let client = reqwest::Client::new();
         let model = E5BaseInt8::new().unwrap();
-        let keyword = "Where Did U Go (G.E.M. 重生版)"
-            .replace(" ", "+")
-            .to_string();
-        let duration = 4 * 60 + 42;
+        let keyword = "Where Did U Go (G.E.M. 重生版)".to_string();
+        let duration = (4 * 60 + 42) * 1000;
         let _result = search(
             &client,
             &keyword,
