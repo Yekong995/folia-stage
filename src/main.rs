@@ -50,9 +50,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // 释放 Folia Stage 状态
     let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/state");
-    folia_client.delete(url).send().await?;
-
-    Ok(())
+    match folia_client.delete(url).send().await {
+        Ok(_) => std::process::exit(0),
+        Err(_) => std::process::exit(0),
+    };
 }
 
 async fn start_service(
@@ -165,10 +166,7 @@ async fn start_service(
                 }
                 Stopped => {
                     let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/state");
-                    match client.delete(url).send().await {
-                        Ok(_) => std::process::exit(0),
-                        Err(_) => std::process::exit(0),
-                    }
+                    client.delete(url).send().await?;
                 }
             },
 
