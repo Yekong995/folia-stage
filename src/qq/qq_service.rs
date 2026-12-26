@@ -3,7 +3,6 @@ use std::error::Error;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::cosine_similarity;
 use crate::error::error::QQ;
 use crate::global::global::{ALBUM_WEIGHT, ARTIST_WEIGHT, DURATION_SCALE, TITLE_WEIGHT};
 use crate::global::scoring::{version_score, version_tags};
@@ -13,6 +12,7 @@ use crate::qq::decrypter::{
 };
 use crate::qq::qq_structs::*;
 use crate::structs::stage_structs::StageNeteaseLyricSource;
+use crate::{cosine_similarity, strip_significant_version};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -55,7 +55,8 @@ async fn search(
     model: &E5BaseInt8,
 ) -> Result<(QQTrackDetails, f32), Box<dyn Error + Send + Sync>> {
     info!("QQ 搜索中...");
-    let safe_keyword: String = keyword.chars().take(60).collect();
+    let search_keyword = &strip_significant_version(&keyword);
+    let safe_keyword: String = search_keyword.chars().take(60).collect();
     let search_id = rand::random_range(0..SEARCH_ID_RANGE)
         + SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() % MILLIS_PER_DAY;
 
