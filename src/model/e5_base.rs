@@ -28,7 +28,7 @@ impl E5BaseInt8 {
     /// }
     /// ```
     pub fn new() -> Result<Self, Box<dyn Error + Send + Sync>> {
-        Self::with_path("./.cache")
+        Self::with_path("./.cache/multilingual-e5-base-onnx-int8")
     }
 
     /// 指定基础目录创建并初始化模型实例
@@ -46,7 +46,7 @@ impl E5BaseInt8 {
     /// }
     /// ```
     pub fn with_path(path: impl AsRef<Path>) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let model_path = path.as_ref().join("multilingual-e5-base-onnx-int8");
+        let model_path = path.as_ref().to_path_buf();
 
         let onnx_file = fs::read(model_path.join("model.onnx"))?;
         let tokenizer_files = TokenizerFiles {

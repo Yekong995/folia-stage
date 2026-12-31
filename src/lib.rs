@@ -48,7 +48,7 @@ pub fn get_stage_lyrics_clock() -> Arc<StageLyricsClockRequest> {
 }
 
 /// 查询 Folia 生成的 connection.json 并自动返回接口信息
-pub fn get_stage_api() -> Result<(String, String), Box<dyn Error>> {
+pub fn get_stage_api() -> Result<(String, String), Box<dyn Error + Send + Sync>> {
     let data_dir = dirs::data_dir().ok_or(UtilError::DirError)?;
 
     let folia_connection_data = data_dir.join("folia").join("stage").join("connection.json");
