@@ -32,3 +32,15 @@
     tokenizer.json
     tokenizer_config.json
 ```
+
+## 项目 Commit 规范
+
+| Commit 类型 | 新版本 | 含义 |
+|---|---|---|
+| `fix:` | 1.2.4 | 修复问题 |
+| `perf:` | 1.2.4 | 性能优化 |
+| `feat:` | 1.3.0 | 新增功能 |
+| `BREAKING CHANGE:` | 2.0.0 | 破坏性变更 |
+| `docs:` | 不发布 | 文档更新 |
+| `chore:` | 不发布 | 日常维护 |
+| `refactor:` | 默认不发布 | 代码重构 |
