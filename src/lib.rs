@@ -31,8 +31,8 @@ use zhconv::{Variant, zhconv};
 #[derive(Parser, Debug)]
 #[command(
     version,
-    author = "Yekong",
-    about = "获取将现在播放的音乐的歌词并交给 Folia 渲染，把舞台留给 Folia",
+    author,
+    about,
     long_about = None,
 )]
 pub struct Args {
