@@ -1,0 +1,34 @@
+name: "git-cliff for SHA-256 repositories"
+description: "Build the pinned git-cliff with SHA-256 support and render cliff.toml."
+inputs:
+  token:
+    description: "GitHub token to list releases and to support GitHub template fields."
+    required: false
+  prepare-only:
+    description: "Only build and run the isolated SHA-256 test. Never publish."
+    default: 'false'
+    required: false
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - id: cache
+      uses: actions/cache@v5
+      with:
+        path: ${{ runner.temp }}/cliff-bin
+        key: git-cliff-2.14.2-sha256-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/git-cliff-sha256/**') }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: python "$GITHUB_ACTION_PATH/cliff_ci.py" build
+    - name: Test the compiled binary against a temporary SHA-256 repository
+      shell: bash
+      run: python "$GITHUB_ACTION_PATH/cliff_ci.py" test
+    - name: Render RELEASE.md with git-cliff
+      if: inputs.prepare-only != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PYTHONUTF8: '1'
+      run: python "$GITHUB_ACTION_PATH/cliff_ci.py" render

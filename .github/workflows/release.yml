@@ -22,15 +22,9 @@ jobs:
           fetch-depth: 0
 
       - name: Generate Release Notes
-        uses: orhun/git-cliff-action@v4
+        uses: ./.github/actions/git-cliff-sha256
         with:
-          config: cliff.toml
-          args: >-
-            --current
-            --strip all
-            ${{ !contains(github.ref_name, '-') && '--ignore-tags=^v.*-' || '' }}
-        env:
-          OUTPUT: RELEASE.md
+          token: ${{ github.token }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
