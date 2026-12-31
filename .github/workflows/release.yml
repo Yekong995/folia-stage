@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Generate Release Notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: >-
+            --current
+            --strip all
+            ${{ !contains(github.ref_name, '-') && '--ignore-tags=^v.*-' || '' }}
+        env:
+          OUTPUT: RELEASE.md
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path target/release/folia-stage.exe `
+            -DestinationPath "folia-stage-windows-x64.zip"
+
+      - name: Publish Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+            $tag = $env:GITHUB_REF_NAME
+
+            $options = @(
+              "--title", $tag,
+              "--notes-file", "RELEASE.md",
+              "--verify-tag"
+            )
+
+            if ($tag -match '-(alpha|beta|rc)\.\d+$') {
+              $options += "--prerelease"
+              Write-Host "Publishing pre-release: $tag"
+            } else {
+              Write-Host "Publishing stable release: $tag"
+            }
+
+            gh release create $tag `
+              "folia-stage-$tag-windows-x64.zip" `
+              @options
