@@ -8,7 +8,8 @@ pub mod structs;
 
 use std::error::Error;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::error::*;
@@ -19,9 +20,90 @@ use crate::netease::netease_service;
 use crate::qq::qq_service;
 use crate::structs::stage_structs::{StageApi, StageLyricsClockRequest, StageNeteaseLyricSource};
 
+use clap::{Parser, Subcommand};
 use dirs;
+use rfd::FileDialog;
+use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 use zhconv::{Variant, zhconv};
+
+/// Arg Parser
+#[derive(Parser, Debug)]
+#[command(
+    version,
+    author = "Yekong",
+    about = "获取将现在播放的音乐的歌词并交给 Folia 渲染，把舞台留给 Folia",
+    long_about = None,
+)]
+pub struct Args {
+    #[command(subcommand)]
+    pub config: Option<Commands>,
+
+    /// E5 临时模型路径
+    #[arg(long)]
+    pub e5_model_path: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// 程序配置界面
+    Config,
+}
+
+/// 程序配置
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigFile {
+    pub e5_model_path: String,
+}
+
+pub fn config_screen() -> Result<(), Box<dyn Error>> {
+    cliclack::intro("Folia-Stage 配置界面")?;
+
+    let selected = cliclack::select("请选择 Multilingual E5 模型配置方式")
+        .initial_value("default")
+        .item("default", "默认", "")
+        .item("browse", "浏览本地文件", "")
+        .item("type", "手动输入", "")
+        .item("exit", "退出", "")
+        .interact()?;
+
+    let mut model_path: String = match selected {
+        "default" => "./.cache/multilingual-e5-base-onnx-int8".into(),
+        "browse" => select_screen(),
+        "type" => cliclack::input("请输入模型路径")
+            .placeholder("./.cache/")
+            .interact()?,
+        "exit" => "".into(),
+        _ => Err(UtilError::ConfigError)?,
+    };
+
+    if model_path.is_empty() {
+        model_path = "./.cache/multilingual-e5-base-onnx-int8".into();
+    }
+
+    let config = ConfigFile {
+        e5_model_path: model_path,
+    };
+
+    let file = File::create("setting.json")?;
+    let mut writer = BufWriter::new(file);
+
+    serde_json::to_writer_pretty(&mut writer, &config)?;
+    Write::flush(&mut writer)?;
+
+    Ok(())
+}
+
+fn select_screen() -> String {
+    if let Some(folder) = FileDialog::new()
+        .set_title("选择 multilingual-e5-base 模型目录")
+        .pick_folder()
+    {
+        folder.display().to_string()
+    } else {
+        "".to_string()
+    }
+}
 
 /// 更新播放器状态和当前的时间校准 Folia 的内部时钟
 pub fn update_position(position_ms: u128, paused: bool) {

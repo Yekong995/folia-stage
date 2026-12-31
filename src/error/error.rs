@@ -11,6 +11,9 @@ pub enum UtilError {
 
     #[error("文件不存在，请开启 Folia 切换至 Stage API 后重试")]
     FileMissing,
+
+    #[error("配置界面出现错误，请重试或回报仓库")]
+    ConfigError,
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -1,10 +1,13 @@
 use std::collections::HashMap;
-use std::io::{self, IsTerminal};
+use std::fs::{File, exists};
+use std::io::{self, BufReader, IsTerminal};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use crate::model::e5_base::E5BaseInt8;
 use crate::structs::stage_structs::{CoverData, StageLyricsRequest};
+use clap::Parser;
 use folia_stage::*;
 
 use base64::Engine as _;
@@ -18,14 +21,46 @@ use reqwest::header::HeaderMap;
 
 use futures::StreamExt;
 use tokio::signal;
-use tracing::{Level, error, info};
+use tracing::{Level, error, info, warn};
 
 static FOLIA_URL: OnceLock<String> = OnceLock::new();
 static FOLIA_TOKEN: OnceLock<String> = OnceLock::new();
+static E5_MODEL_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
+
+    match Args::parse() {
+        Args {
+            config: Some(Commands::Config),
+            ..
+        } => {
+            match config_screen() {
+                Ok(()) => {}
+                Err(e) => {
+                    error!(e);
+                    std::process::exit(-1);
+                }
+            };
+        }
+        Args {
+            e5_model_path: Some(e5_path),
+            ..
+        } => {
+            E5_MODEL_PATH.get_or_init(|| e5_path);
+        }
+        _ => {}
+    };
+
+    if exists("setting.json").unwrap() {
+        let file = File::open("setting.json").unwrap();
+        let reader = BufReader::new(file);
+        let config: ConfigFile = serde_json::from_reader(reader).unwrap();
+        E5_MODEL_PATH.get_or_init(|| config.e5_model_path.into());
+    } else {
+        warn!("你还没有进行过设定 运行 folia-stage config 进行设定");
+    }
 
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
@@ -50,8 +85,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     FOLIA_TOKEN
         .set(format!("Bearer {}", token))
         .map_err(|_| "Token 重复初始化")?;
+
     info!("初始化 multilingual-e5-base 模型 若没有该模型请自行下载");
-    let model = E5BaseInt8::new()?;
+    let model = match E5_MODEL_PATH.get() {
+        Some(path) => {
+            info!("使用自定义模型路径: {}", path.display());
+            E5BaseInt8::with_path(path)?
+        }
+        None => {
+            info!("使用默认模型路径");
+            E5BaseInt8::new()?
+        }
+    };
 
     let mut folia_header = HeaderMap::new();
     folia_header.insert("Authorization", FOLIA_TOKEN.get().unwrap().parse().unwrap());
@@ -60,7 +105,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let result = tokio::select! {
         result = start_service(&folia_client, &model) => result,
-        signal = signal::ctrl_c() => {
+        _ = signal::ctrl_c() => {
             println!("\n收到 Ctrl+C，开始清理资源...");
             Ok(())
         },
