@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::io::{self, IsTerminal};
+use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use crate::model::e5_base::E5BaseInt8;
@@ -22,44 +24,63 @@ static FOLIA_URL: OnceLock<String> = OnceLock::new();
 static FOLIA_TOKEN: OnceLock<String> = OnceLock::new();
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
-    info!("尝试读取 connection.json");
-    let (url, token) = match get_stage_api() {
-        Ok((url, token)) => (url, token),
+
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             error!("{e}");
-            std::process::exit(1);
+
+            if io::stdin().is_terminal() {
+                eprintln!("\n按 Enter 键退出...");
+                let _ = io::stdin().read_line(&mut String::new());
+            }
+
+            ExitCode::FAILURE
         }
-    };
-    FOLIA_URL.set(url)?;
-    FOLIA_TOKEN.set(format!("Bearer {}", token))?;
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    info!("尝试读取 connection.json");
+    let (url, token) = get_stage_api()?;
+
+    FOLIA_URL.set(url).map_err(|_| "URL 重复初始化")?;
+    FOLIA_TOKEN
+        .set(format!("Bearer {}", token))
+        .map_err(|_| "Token 重复初始化")?;
     info!("初始化 multilingual-e5-base 模型 若没有该模型请自行下载");
     let model = E5BaseInt8::new()?;
 
     let mut folia_header = HeaderMap::new();
     folia_header.insert("Authorization", FOLIA_TOKEN.get().unwrap().parse().unwrap());
+
     let folia_client = Client::builder().default_headers(folia_header).build()?;
 
-    tokio::select! {
-        _ = start_service(&folia_client, &model) => {},
-        _ = signal::ctrl_c() => {
+    let result = tokio::select! {
+        result = start_service(&folia_client, &model) => result,
+        signal = signal::ctrl_c() => {
             println!("\n收到 Ctrl+C，开始清理资源...");
+            Ok(())
         },
-    }
+    };
 
     // 释放 Folia Stage 状态
-    let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/state");
-    match folia_client.delete(url).send().await {
-        Ok(_) => std::process::exit(0),
-        Err(_) => std::process::exit(0),
-    };
+    let url = format!("{}/stage/state", FOLIA_URL.get().unwrap());
+    let _ = folia_client
+        .delete(url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await;
+
+    result
 }
 
 async fn start_service(
     client: &Client,
     model: &E5BaseInt8,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
     let mut header = HeaderMap::new();
     header.insert(reqwest::header::USER_AGENT, ua.parse().unwrap());
@@ -111,7 +132,7 @@ async fn start_service(
                     None => (None, None),
                 };
 
-                let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/lyrics");
+                let url = format!("{}/stage/lyrics", FOLIA_URL.get().unwrap());
 
                 let req = StageLyricsRequest {
                     title: Some(track.title),
@@ -125,7 +146,7 @@ async fn start_service(
                     paused: Some(false),
                 };
 
-                let resp = client.post(url).json(&req).send().await.unwrap();
+                let resp = client.post(url).json(&req).send().await?;
                 match resp.status() {
                     StatusCode::OK => {}
                     _ => {
@@ -139,8 +160,7 @@ async fn start_service(
                 state,
             } => match state {
                 Playing => {
-                    let clock_url =
-                        format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/lyrics/clock");
+                    let clock_url = format!("{}/stage/lyrics/clock", FOLIA_URL.get().unwrap());
                     update_status(false);
                     let clock_req = get_stage_lyrics_clock();
                     let resp = client.post(clock_url).json(&*clock_req).send().await?;
@@ -152,8 +172,7 @@ async fn start_service(
                     }
                 }
                 Paused => {
-                    let clock_url =
-                        format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/lyrics/clock");
+                    let clock_url = format!("{}/stage/lyrics/clock", FOLIA_URL.get().unwrap());
                     update_status(true);
                     let clock_req = get_stage_lyrics_clock();
                     let resp = client.post(clock_url).json(&*clock_req).send().await?;
@@ -165,8 +184,12 @@ async fn start_service(
                     }
                 }
                 Stopped => {
-                    let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/state");
-                    client.delete(url).send().await?;
+                    let url = format!("{}/stage/state", FOLIA_URL.get().unwrap());
+                    let _ = client
+                        .delete(url)
+                        .timeout(std::time::Duration::from_secs(2))
+                        .send()
+                        .await;
                 }
             },
 
@@ -174,7 +197,7 @@ async fn start_service(
                 player_name: _,
                 position,
             } => {
-                let url = format!("{}{}", FOLIA_URL.get().unwrap(), "/stage/lyrics/clock");
+                let url = format!("{}/stage/lyrics/clock", FOLIA_URL.get().unwrap());
                 let ps = position.as_millis();
                 update_position(ps, false);
 
