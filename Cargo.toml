@@ -1,6 +1,9 @@
 [package]
 name = "folia-stage"
-version = "0.3.0"
+version = "0.4.0"
+authors = ["Yekong"]
+description = "获取将现在播放的音乐的歌词并交给 Folia 渲染，把舞台留给 Folia"
+repository = "https://github.com/Yekong995/folia-stage"
 edition = "2024"
 
 [dependencies]
