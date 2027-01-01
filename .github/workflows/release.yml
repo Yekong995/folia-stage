@@ -40,7 +40,7 @@ jobs:
         run: |
           Compress-Archive `
             -Path target/release/folia-stage.exe `
-            -DestinationPath "folia-stage-windows-x64.zip"
+            -DestinationPath "folia-stage-${env:GITHUB_REF_NAME}-windows-x64.zip"
 
       - name: Publish Release
         shell: pwsh
