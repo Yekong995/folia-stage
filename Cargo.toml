@@ -15,7 +15,11 @@ clap = { version = "4.6.10", features = ["derive"] }
 cliclack = "0.5.8"
 dirs = "7.0.0"
 ecb = { version = "0.2.1", features = ["alloc", "block-padding"] }
-fastembed = "8.0.0"
+fastembed = { version = "8.0.0", default-features = false, features = [
+    "onnx",
+    "onig",
+    "ort-download-binaries-native-tls",
+] }
 flate2 = "1.1.11"
 futures = "0.3.34"
 hex = "0.4.3"
@@ -29,13 +33,21 @@ saphyr = "0.4.1"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1.54.2", features = [
+    "macros",
+    "rt-multi-thread",
+    "signal",
+] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 xmltree = "0.12.0"
-zhconv = "0.4.2"
+zhconv = { version = "0.4.2", default-features = false, features = [
+    "compress",
+    "mediawiki-hans",
+] }
 
 [profile.release]
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
