@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use crate::structs::lrc_format::UnifiedLines;
 use crate::structs::stage_structs::StageLyricsClockRequest;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
@@ -120,3 +121,7 @@ pub static SIGNIFICANT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// StageLyricsClockRequest 全局变量锁
 pub static STAGE_LYRICS_CLOCK: LazyLock<ArcSwap<StageLyricsClockRequest>> =
     LazyLock::new(|| ArcSwap::from_pointee(StageLyricsClockRequest::default()));
+
+/// StageLyricsClockRequest 全局变量锁
+pub static UNIFIED_LRC_FORMAT: LazyLock<ArcSwap<Vec<UnifiedLines>>> =
+    LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));

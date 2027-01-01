@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 use tracing::info;
@@ -13,8 +15,11 @@ use crate::global::scoring::{version_score, version_tags};
 use crate::model::e5_base::E5BaseInt8;
 use crate::netease::eapi::*;
 use crate::netease::netease_structs::NeteaseTrackDetails;
-use crate::structs::stage_structs::StageNeteaseLyricSource;
-use crate::{cosine_similarity, strip_significant_version};
+use crate::structs::lrc_format::{UnifiedLines, UnifiedWords};
+use crate::{cosine_similarity, parse_lrc, strip_significant_version};
+
+static WORD_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(([0-9]+),([0-9]+),[0-9]+\)").unwrap());
 
 /// Netease 搜索歌曲元数据
 async fn search(
@@ -181,7 +186,7 @@ pub async fn fetch_lyric(
     artist: &str,
     album: &str,
     model: &E5BaseInt8,
-) -> Result<(StageNeteaseLyricSource, f32), Box<dyn Error + Send + Sync>> {
+) -> Result<(Vec<UnifiedLines>, f32), Box<dyn Error + Send + Sync>> {
     let (id, points) = match search(client, keyword, duration, artist, album, model).await {
         Ok((id, points)) => (id, points),
         Err(e) => return Err(e),
@@ -213,12 +218,14 @@ pub async fn fetch_lyric(
     // 优先提取 yrc 逐字歌词，无则回退到 lrc 普通歌词（忽略 tlyric / ytlrc 翻译）
     if let Some(yrc) = extract_valid_lyric(&json_data, "yrc") {
         info!("Netease 成功获取歌词");
-        return Ok((StageNeteaseLyricSource::from_yrc(yrc), points + 0.5)); // 网易的 YRC 本身是逐字歌词，这里做逐字歌词分数补偿
+        let unified_lyric = parse_yrc(&yrc);
+        return Ok((unified_lyric, points + 0.5)); // 网易的 YRC 本身是逐字歌词，这里做逐字歌词分数补偿
     }
 
     if let Some(lrc) = extract_valid_lyric(&json_data, "lrc") {
         info!("Netease 成功获取歌词");
-        return Ok((StageNeteaseLyricSource::from_lrc(lrc), points));
+        let unified_lyric = parse_lrc(&lrc, duration);
+        return Ok((unified_lyric, points));
     }
 
     Err(Netease::LyricsMissing(id))?
@@ -244,6 +251,51 @@ fn extract_valid_lyric(json_data: &Value, key: &str) -> Option<String> {
     }
 
     Some(lyric.to_string())
+}
+
+/// 解析 YRC 格式并转换成项目统一格式
+fn parse_yrc(lyric: &str) -> Vec<UnifiedLines> {
+    lyric
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start().strip_prefix('[')?;
+            let (time_data, line_data) = line.split_once(']')?;
+            let (start_ms, line_dur) = time_data.split_once(',')?;
+
+            let mut yrc_line = UnifiedLines {
+                start_ms: start_ms.parse().ok()?,
+                line_duration: line_dur.parse().ok()?,
+                words_by_words: Vec::new(),
+            };
+
+            let mut tags = WORD_TAG.captures_iter(line_data).peekable();
+
+            while let Some(tag) = tags.next() {
+                let w_start = tag[1].parse::<u128>().ok()?;
+                let w_dur = tag[2].parse::<u128>().ok()?;
+
+                let text_start = tag.get(0)?.end();
+                let text_end = match tags.peek() {
+                    Some(next) => next.get(0)?.start(),
+                    None => line_data.len(),
+                };
+
+                let text = &line_data[text_start..text_end];
+
+                if text.is_empty() {
+                    continue;
+                }
+
+                yrc_line.words_by_words.push(UnifiedWords {
+                    words: text.to_string(),
+                    start_ms: w_start,
+                    words_duration: w_dur,
+                });
+            }
+
+            (!yrc_line.words_by_words.is_empty()).then_some(yrc_line)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -284,17 +336,10 @@ mod tests {
     async fn netease_fetch_test() -> Result<(), Box<dyn Error + Send + Sync>> {
         let client = reqwest::Client::new();
         let model = E5BaseInt8::new()?;
-        let keyword = "Love Story".into();
-        let duration = 0;
-        let _result = fetch_lyric(
-            &client,
-            keyword,
-            duration,
-            "Taylor Swift".into(),
-            "".into(),
-            &model,
-        )
-        .await;
+        let keyword = "至少还有你".to_string();
+        let duration = (4 * 60 + 34) * 1000;
+        let _result =
+            fetch_lyric(&client, &keyword, duration, "".into(), "".into(), &model).await?;
 
         Ok(())
     }

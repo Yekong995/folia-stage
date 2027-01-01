@@ -13,11 +13,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::error::*;
-use crate::global::global::{HARMLESS_AC, SIGNIFICANT_REGEX, STAGE_LYRICS_CLOCK};
+use crate::global::global::{
+    HARMLESS_AC, SIGNIFICANT_REGEX, STAGE_LYRICS_CLOCK, UNIFIED_LRC_FORMAT,
+};
 use crate::lrclib::lrclib_service;
 use crate::model::e5_base::E5BaseInt8;
 use crate::netease::netease_service;
 use crate::qq::qq_service;
+use crate::structs::lrc_format::{UnifiedLines, UnifiedWords};
 use crate::structs::stage_structs::{StageApi, StageLyricsClockRequest, StageNeteaseLyricSource};
 
 use clap::{Parser, Subcommand};
@@ -129,6 +132,11 @@ pub fn get_stage_lyrics_clock() -> Arc<StageLyricsClockRequest> {
     STAGE_LYRICS_CLOCK.load_full()
 }
 
+/// 更新全局歌词
+fn update_lyrics(lyric: Vec<UnifiedLines>) {
+    UNIFIED_LRC_FORMAT.store(Arc::new(lyric));
+}
+
 /// 查询 Folia 生成的 connection.json 并自动返回接口信息
 pub fn get_stage_api() -> Result<(String, String), Box<dyn Error + Send + Sync>> {
     let data_dir = dirs::data_dir().ok_or(UtilError::DirError)?;
@@ -195,6 +203,8 @@ pub async fn auto_select_lyric(
 
     if let Some((source, lyric, points)) = best_lyric {
         info!("最终选择来源: {source}, points: {points:.2}");
+        update_lyrics(lyric.clone());
+        let lyric = StageNeteaseLyricSource::from_unified(lyric);
         Ok(lyric)
     } else {
         let details = errors
@@ -204,6 +214,67 @@ pub async fn auto_select_lyric(
             .join("; ");
         Err(LyricError::AllSourcesFailed(details).into())
     }
+}
+
+/// 解析 LRC 格式并转换成项目统一格式
+pub fn parse_lrc(lyric: &str, duration: u128) -> Vec<UnifiedLines> {
+    let mut unified_lyric = Vec::new();
+
+    let mut lines = lyric
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim().strip_prefix('[')?;
+            let (timestamp, text) = line.split_once(']')?;
+            let (minutes, seconds) = timestamp.split_once(':')?;
+            let (seconds, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+
+            let minutes = minutes.parse::<u128>().ok()?;
+            let seconds = seconds.parse::<u128>().ok()?;
+
+            if seconds >= 60 {
+                return None;
+            }
+
+            let millis = match fraction.len() {
+                0 => 0,
+                1 => fraction.parse::<u128>().ok()? * 100,
+                2 => fraction.parse::<u128>().ok()? * 10,
+                3 => fraction.parse::<u128>().ok()?,
+                _ => return None,
+            };
+
+            let start_ms = minutes
+                .checked_mul(60_000)?
+                .checked_add(seconds * 1000 + millis)?;
+
+            Some((start_ms, text.trim()))
+        })
+        .peekable();
+
+    while let Some((start_ms, text)) = lines.next() {
+        let end_ms = lines
+            .peek()
+            .map(|(next_start, _)| *next_start)
+            .unwrap_or(duration);
+
+        let line_duration = end_ms.saturating_sub(start_ms);
+
+        if text.is_empty() {
+            continue;
+        }
+
+        unified_lyric.push(UnifiedLines {
+            start_ms,
+            line_duration,
+            words_by_words: vec![UnifiedWords {
+                words: text.to_string(),
+                start_ms,
+                words_duration: line_duration,
+            }],
+        });
+    }
+
+    unified_lyric
 }
 
 /// 从标题中剔除无害词

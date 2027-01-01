@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::structs::lrc_format::UnifiedLines;
+
 /// connection.json 内固定变量
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +85,28 @@ impl StageNeteaseLyricSource {
             source_type: "netease",
             yrc: None,
             lrc: Some(StageNeteaseLyricBranch { lyric }),
+        }
+    }
+
+    pub fn from_unified(unified_lrc: Vec<UnifiedLines>) -> Self {
+        let mut lyric: Vec<String> = Vec::new();
+        for i in unified_lrc {
+            let mut lines = format!("[{},{}]", i.start_ms, i.line_duration);
+            for word in i.words_by_words {
+                let tmp = format!(
+                    "({},{},0){}",
+                    word.start_ms, word.words_duration, word.words
+                );
+                lines.push_str(&tmp);
+            }
+            lyric.push(lines);
+        }
+        let lyric = lyric.join("\n");
+
+        Self {
+            source_type: "netease",
+            yrc: Some(StageNeteaseLyricBranch { lyric }),
+            lrc: None,
         }
     }
 }

@@ -9,14 +9,13 @@ use crate::global::global::{
 use crate::global::scoring::{version_score, version_tags};
 use crate::lrclib::lrclib_structs::{LyricDetails, TrackDetails};
 use crate::model::e5_base::E5BaseInt8;
-use crate::structs::stage_structs::StageNeteaseLyricSource;
+use crate::structs::lrc_format::{UnifiedLines, UnifiedWords};
 use crate::{cosine_similarity, strip_significant_version};
 
 use regex::Regex;
 use reqwest::Client;
 use saphyr::{LoadableYamlNode, Yaml};
 use tracing::info;
-use zhconv::{Variant, zhconv};
 
 static URL: &str = "https://lrclib.net";
 static PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{P}+").unwrap());
@@ -155,7 +154,7 @@ pub async fn fetch_lyric(
     artist: &str,
     album: &str,
     model: &E5BaseInt8,
-) -> Result<(StageNeteaseLyricSource, f32), Box<dyn Error + Send + Sync>> {
+) -> Result<(Vec<UnifiedLines>, f32), Box<dyn Error + Send + Sync>> {
     let (id, points) = match search(&client, keyword, duration, artist, album, &model).await {
         Ok((id, points)) => (id, points),
         Err(e) => return Err(e),
@@ -178,16 +177,15 @@ pub async fn fetch_lyric(
             Ok(lyric) => lyric,
             Err(e) => return Err(e),
         };
-        let netease_lyric = StageNeteaseLyricSource::from_yrc(lyric);
         info!("LRCLib 成功获取歌词");
-        return Ok((netease_lyric, points));
+        return Ok((lyric, points));
     }
 
     Err(LRCLib::WordsnLineMissing)?
 }
 
 /// 传入 YAML 进行解析并转换格式成网易格式歌词
-fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
+fn parse_yaml(data: String) -> Result<Vec<UnifiedLines>, Box<dyn Error + Send + Sync>> {
     let lyrics = Yaml::load_from_str(&data)?;
     let lyric = &lyrics[0];
 
@@ -196,8 +194,7 @@ fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
         Err(LRCLib::WordsnLineMissing)?
     }
 
-    let mut structured_lrc: Vec<String> = Vec::new();
-    let mut last_end_ms: Option<i64> = None;
+    let mut structured_lrc: Vec<UnifiedLines> = Vec::new();
     for line in lines {
         let Some(start_ms) = line
             .as_mapping_get("start_ms")
@@ -214,13 +211,6 @@ fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
             .and_then(|w| w.as_sequence())
             .filter(|ws| !ws.is_empty());
 
-        if let Some(prev_end) = last_end_ms {
-            let gap = start_ms - prev_end;
-            if gap >= 1000 {
-                structured_lrc.push(format!("[{},{}]", prev_end, gap));
-            }
-        }
-
         let line_end = end_ms.unwrap_or_else(|| {
             words
                 .and_then(|ws| ws.last())
@@ -231,7 +221,11 @@ fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
         });
 
         let line_dur = (line_end - start_ms).max(0);
-        let mut yrc_line = format!("[{},{}]", start_ms, line_dur);
+        let mut yrc_line = UnifiedLines {
+            start_ms: start_ms as u128,
+            line_duration: line_dur as u128,
+            words_by_words: Vec::new(),
+        };
 
         if let Some(words) = words {
             for (i, w) in words.iter().enumerate() {
@@ -257,7 +251,12 @@ fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
                     .unwrap_or(line_end);
 
                 let w_dur = (w_end - w_start).max(0);
-                yrc_line.push_str(&format!("({},{},0){}", w_start, w_dur, w_text));
+                yrc_line.words_by_words.push(UnifiedWords {
+                    words: w_text.to_string(),
+                    start_ms: w_start as u128,
+                    words_duration: w_dur as u128,
+                });
+                // yrc_line.push_str(&format!("({},{},0){}", w_start, w_dur, w_text));
             }
         } else {
             let text = line
@@ -268,15 +267,19 @@ fn parse_yaml(data: String) -> Result<String, Box<dyn Error + Send + Sync>> {
             let text = clean_lyric_text(text);
 
             if !text.is_empty() {
-                yrc_line.push_str(&format!("({},{},0){}", start_ms, line_dur, text));
+                // yrc_line.push_str(&format!("({},{},0){}", start_ms, line_dur, text));
+                yrc_line.words_by_words.push(UnifiedWords {
+                    words: text.to_string(),
+                    start_ms: start_ms as u128,
+                    words_duration: line_dur as u128,
+                });
             }
         }
 
-        last_end_ms = Some(line_end);
         structured_lrc.push(yrc_line);
     }
 
-    Ok(zhconv(&structured_lrc.join("\n"), Variant::ZhHans))
+    Ok(structured_lrc)
 }
 
 #[cfg(test)]

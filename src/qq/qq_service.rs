@@ -11,8 +11,8 @@ use crate::qq::decrypter::{
     create_xml_document, decrypt_lyrics, get_node_attribute, recursion_find_element,
 };
 use crate::qq::qq_structs::*;
-use crate::structs::stage_structs::StageNeteaseLyricSource;
-use crate::{cosine_similarity, strip_significant_version};
+use crate::structs::lrc_format::{UnifiedLines, UnifiedWords};
+use crate::{cosine_similarity, parse_lrc, strip_significant_version};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -217,7 +217,7 @@ pub async fn fetch_lyric(
     artist: &str,
     album: &str,
     model: &E5BaseInt8,
-) -> Result<(StageNeteaseLyricSource, f32), Box<dyn Error + Send + Sync>> {
+) -> Result<(Vec<UnifiedLines>, f32), Box<dyn Error + Send + Sync>> {
     let (qtrack, point) = search(client, keyword, duration, artist, album, model).await?;
 
     let album_name = STANDARD.encode(qtrack.album);
@@ -294,22 +294,25 @@ pub async fn fetch_lyric(
 
         info!("QQ 成功获取逐字歌词");
 
-        return Ok((StageNeteaseLyricSource::from_yrc(yrc), point + 0.5));
+        return Ok((yrc, point + 0.5));
     }
 
     if LRC_LINE_REGEX.is_match(lyric) {
         info!("QQ 成功获取逐行歌词");
-
-        return Ok((StageNeteaseLyricSource::from_lrc(lyric.to_owned()), point));
+        let lrc = parse_lrc(lyric, duration);
+        return Ok((lrc, point));
     }
 
     Err(QQ::LyricMissing)?
 }
 
 /// 将 QQ QRC 逐字歌词转换为网易云 YRC 格式
-fn parse_qrc(lyric: &str) -> Result<String, QQ> {
+/// 解析 QRC 格式并转换成项目统一格式
+fn parse_qrc(lyric: &str) -> Result<Vec<UnifiedLines>, QQ> {
     let mut structured_lyric = Vec::new();
     let mut lines = QRC_LINE_REGEX.captures_iter(lyric).peekable();
+
+    let parse_ms = |s: &str| s.parse::<u128>().map_err(|_| QQ::LyricMissing);
 
     while let Some(line) = lines.next() {
         let header = line.get(0).unwrap();
@@ -327,13 +330,16 @@ fn parse_qrc(lyric: &str) -> Result<String, QQ> {
             continue;
         }
 
-        let mut yrc_line = header.as_str().to_owned();
+        let mut qrc_line = UnifiedLines {
+            start_ms: parse_ms(&line[1])?,
+            line_duration: parse_ms(&line[2])?,
+            words_by_words: Vec::new(),
+        };
+
         let mut last_end = 0;
 
         for word in QRC_WORD_REGEX.captures_iter(content) {
             let text = &word[1];
-            let word_start = &word[2];
-            let word_duration = &word[3];
 
             last_end = word.get(0).unwrap().end();
 
@@ -341,19 +347,29 @@ fn parse_qrc(lyric: &str) -> Result<String, QQ> {
                 continue;
             }
 
-            yrc_line.push_str(&format!("({},{},0){}", word_start, word_duration, text));
+            qrc_line.words_by_words.push(UnifiedWords {
+                words: text.to_string(),
+                start_ms: parse_ms(&word[2])?,
+                words_duration: parse_ms(&word[3])?,
+            });
         }
 
         if last_end == 0 {
             // 存在行时间轴但没有逐字时间轴时，整行作为一个词
-            yrc_line.push_str(&format!("({},{},0){}", &line[1], &line[2], content));
+            qrc_line.words_by_words.push(UnifiedWords {
+                words: content.to_string(),
+                start_ms: qrc_line.start_ms,
+                words_duration: qrc_line.line_duration,
+            });
         } else if last_end < content.len() {
-            // 保留末尾没有时间标签的标点等文本
-            yrc_line.push_str(&content[last_end..]);
+            // 将末尾没有时间标签的标点等文本追加到最后一个词
+            if let Some(last_word) = qrc_line.words_by_words.last_mut() {
+                last_word.words.push_str(&content[last_end..]);
+            }
         }
 
-        if yrc_line.len() > header.as_str().len() {
-            structured_lyric.push(yrc_line);
+        if !qrc_line.words_by_words.is_empty() {
+            structured_lyric.push(qrc_line);
         }
     }
 
@@ -361,7 +377,7 @@ fn parse_qrc(lyric: &str) -> Result<String, QQ> {
         Err(QQ::LyricMissing)?
     }
 
-    Ok(structured_lyric.join("\n"))
+    Ok(structured_lyric)
 }
 
 #[cfg(test)]
@@ -422,22 +438,4 @@ mod test {
 
         Ok(())
     }
-}
-
-#[test]
-fn parse_qrc_test() {
-    let qrc = "\
-[ti:测试歌曲]
-[ar:测试歌手]
-[offset:0]
-[10000,2000]今(10000,500)天(10500,500)很(11000,400)好(11400,600)
-[13000,2000]Hello (13000,1000)World(14000,1000)";
-
-    let expected = "\
-[10000,2000](10000,500,0)今(10500,500,0)天(11000,400,0)很(11400,600,0)好
-[13000,2000](13000,1000,0)Hello (14000,1000,0)World";
-
-    let result = super::qq_service::parse_qrc(qrc).unwrap();
-
-    assert_eq!(result, expected);
 }
