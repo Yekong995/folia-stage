@@ -12,7 +12,87 @@ permissions:
   contents: write
 
 jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: read
+
+    env:
+      ORT_VERSION: "1.24.2"
+      ORT_SHA256: "43725474ba5663642e17684717946693850e2005efbd724ac72da278fead25e6"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            cmake
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Download ONNX Runtime
+        run: |
+          ORT_NAME="onnxruntime-linux-x64-${ORT_VERSION}"
+          ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${ORT_NAME}.tgz"
+
+          curl -fL --retry 3 "$ORT_URL" -o onnxruntime.tgz
+
+          echo "${ORT_SHA256}  onnxruntime.tgz" | sha256sum -c -
+
+          tar -xzf onnxruntime.tgz
+
+      - name: Package
+        run: |
+          ORT_DIR="onnxruntime-linux-x64-${ORT_VERSION}"
+          PACKAGE="folia-stage-${GITHUB_REF_NAME}-linux-x64"
+
+          mkdir -p dist/folia-stage
+
+          install -m 755 target/release/folia-stage \
+            dist/folia-stage/folia-stage
+
+          cp -L "$ORT_DIR/lib/libonnxruntime.so" \
+            dist/folia-stage/libonnxruntime.so
+
+          cp "$ORT_DIR/LICENSE" \
+            dist/folia-stage/LICENSE-onnxruntime
+
+          cp "$ORT_DIR/ThirdPartyNotices.txt" \
+            dist/folia-stage/
+
+          tar -czf "${PACKAGE}.tar.gz" -C dist folia-stage
+
+      - name: Verify Package
+        run: |
+          cd dist/folia-stage
+
+          ./folia-stage --version
+
+          python3 -c 'import ctypes; ctypes.CDLL("./libonnxruntime.so").OrtGetApiBase'
+
+      - name: Upload Linux Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: folia-stage-*-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
   release:
+    needs: build-linux
     runs-on: windows-latest
 
     steps:
@@ -42,26 +122,33 @@ jobs:
             -Path target/release/folia-stage.exe `
             -DestinationPath "folia-stage-${env:GITHUB_REF_NAME}-windows-x64.zip"
 
+      - name: Download Linux Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x64
+          path: .
+
       - name: Publish Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-            $tag = $env:GITHUB_REF_NAME
+          $tag = $env:GITHUB_REF_NAME
 
-            $options = @(
-              "--title", $tag,
-              "--notes-file", "RELEASE.md",
-              "--verify-tag"
-            )
+          $options = @(
+            "--title", $tag,
+            "--notes-file", "RELEASE.md",
+            "--verify-tag"
+          )
 
-            if ($tag -match '-(alpha|beta|rc)\.\d+$') {
-              $options += "--prerelease"
-              Write-Host "Publishing pre-release: $tag"
-            } else {
-              Write-Host "Publishing stable release: $tag"
-            }
+          if ($tag -match '-(alpha|beta|rc)\.\d+$') {
+            $options += "--prerelease"
+            Write-Host "Publishing pre-release: $tag"
+          } else {
+            Write-Host "Publishing stable release: $tag"
+          }
 
-            gh release create $tag `
-              "folia-stage-$tag-windows-x64.zip" `
-              @options
+          gh release create $tag `
+            "folia-stage-$tag-windows-x64.zip" `
+            "folia-stage-$tag-linux-x64.tar.gz" `
+            @options

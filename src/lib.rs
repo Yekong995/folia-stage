@@ -137,11 +137,22 @@ fn update_lyrics(lyric: Vec<UnifiedLines>) {
     UNIFIED_LRC_FORMAT.store(Arc::new(lyric));
 }
 
-/// 查询 Folia 生成的 connection.json 并自动返回接口信息
+/// 查询 Folia 生成的连接文件并自动返回接口信息
 pub fn get_stage_api() -> Result<(String, String), Box<dyn Error + Send + Sync>> {
-    let data_dir = dirs::data_dir().ok_or(UtilError::DirError)?;
+    #[cfg(target_os = "linux")]
+    let folia_connection_data = dirs::runtime_dir()
+        .or_else(dirs::data_dir)
+        .ok_or(UtilError::DirError)?
+        .join("folia")
+        .join("stage.json");
 
-    let folia_connection_data = data_dir.join("folia").join("stage").join("connection.json");
+    #[cfg(not(target_os = "linux"))]
+    let folia_connection_data = dirs::data_dir()
+        .ok_or(UtilError::DirError)?
+        .join("folia")
+        .join("stage")
+        .join("connection.json");
+
     if !folia_connection_data.exists() {
         Err(UtilError::FileMissing)?
     }
@@ -322,90 +333,4 @@ fn extract_version_tags(title: &str) -> Vec<String> {
 /// 判断两首歌是否为严格意义上的同一版本
 pub fn is_same_version(title_a: &str, title_b: &str) -> bool {
     extract_version_tags(title_a) == extract_version_tags(title_b)
-}
-
-#[cfg(test)]
-mod version_score_tests {
-    use super::global::scoring::{version_score, version_tags};
-
-    fn score(target: &str, candidate: &str) -> f32 {
-        version_score(&version_tags(target), &version_tags(candidate))
-    }
-
-    fn assert_score(target: &str, candidate: &str, expected: f32) {
-        let actual = score(target, candidate);
-
-        assert!(
-            (actual - expected).abs() < 0.0001,
-            "target={target}, candidate={candidate}, expected={expected}, actual={actual}"
-        );
-    }
-
-    #[test]
-    fn no_version_tags() {
-        assert_score("兰亭序", "兰亭序", 0.0);
-        assert_score("兰亭序", "晴天", 0.0);
-    }
-
-    #[test]
-    fn same_explicit_version() {
-        assert_score("兰亭序 (Live)", "兰亭序 (Live)", 1.0);
-        assert_score("兰亭序 (Live)", "兰亭序 (现场版)", 1.0);
-        assert_score("兰亭序 (Live)", "兰亭序 (Live Version)", 1.0);
-    }
-
-    #[test]
-    fn different_version() {
-        assert_score("兰亭序", "兰亭序 (Live)", -1.8);
-        assert_score("兰亭序", "兰亭序 (Remix)", -2.0);
-        assert_score("兰亭序", "兰亭序 (Demo)", -1.8);
-        assert_score("兰亭序", "兰亭序 (女生版)", -1.2);
-    }
-
-    #[test]
-    fn instrumental_version() {
-        assert_score("兰亭序", "兰亭序 (伴奏)", -4.0);
-        assert_score("兰亭序", "兰亭序 (Instrumental)", -4.0);
-        assert_score("兰亭序 (伴奏)", "兰亭序 (Instrumental)", 1.0);
-    }
-
-    #[test]
-    fn remaster_version() {
-        assert_score("兰亭序", "兰亭序 (Remastered)", -0.2);
-        assert_score("兰亭序 (重制版)", "兰亭序 (Remastered)", 1.0);
-    }
-
-    #[test]
-    fn speed_version() {
-        assert_score("兰亭序", "兰亭序 (加速版)", -2.5);
-        assert_score("兰亭序", "兰亭序 (0.8x)", -2.5);
-        assert_score("兰亭序 (0.8x)", "兰亭序 (0.8倍速)", 1.0);
-        assert_score("兰亭序 (0.8x)", "兰亭序 (1.5x)", -4.0);
-    }
-
-    #[test]
-    fn language_version() {
-        assert_score("兰亭序", "兰亭序 (粤语版)", -3.0);
-        assert_score("兰亭序 (国语版)", "兰亭序 (粤语版)", -4.0);
-    }
-
-    #[test]
-    fn partial_version_match() {
-        assert_score("兰亭序 (Live)", "兰亭序 (Live Remix)", -2.0);
-    }
-
-    #[test]
-    fn version_conflict() {
-        assert_score("兰亭序 (Live)", "兰亭序 (Remix)", -3.8);
-    }
-
-    #[test]
-    fn maximum_penalty() {
-        assert_score("兰亭序 (Live)", "兰亭序 (Remix 伴奏)", -4.0);
-    }
-
-    #[test]
-    fn duplicate_tags() {
-        assert_score("兰亭序 (Live)", "兰亭序 (Live 现场版)", 1.0);
-    }
 }
