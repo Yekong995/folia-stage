@@ -67,7 +67,7 @@ special_tokens_map.json
 
 **找不到 Folia 连接文件？**
 
-先确认 Folia 已启动，再检查连接文件。Windows 通常位于 `%APPDATA%\folia\stage\connection.json`。Linux 优先使用 `$XDG_RUNTIME_DIR/folia/stage.json`，仅在无法取得运行时目录时改用用户数据目录下的 `folia/stage.json`。
+先确认 Folia 已启动，再检查连接文件。Windows 通常位于 `%APPDATA%\folia\stage\connection.json`。Linux 优先使用 `$XDG_RUNTIME_DIR/folia/stage.json`，仅在无法取得运行时目录时改用用户数据目录下的 `folia/connection.json`。
 
 **换了播放器，歌词为什么没有切换？**
 
