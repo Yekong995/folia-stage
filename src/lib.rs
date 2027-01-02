@@ -10,7 +10,7 @@ use std::error::Error;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::error::*;
 use crate::global::global::{
@@ -21,14 +21,20 @@ use crate::model::e5_base::E5BaseInt8;
 use crate::netease::netease_service;
 use crate::qq::qq_service;
 use crate::structs::lrc_format::{UnifiedLines, UnifiedWords};
-use crate::structs::stage_structs::{StageApi, StageLyricsClockRequest, StageNeteaseLyricSource};
+use crate::structs::stage_structs::{
+    StageApi, StageLyricsClockRequest, StageLyricsRequest, StageNeteaseLyricSource,
+};
 
 use clap::{Parser, Subcommand};
 use dirs;
+use reqwest::{Client, StatusCode};
 use rfd::FileDialog;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 use zhconv::{Variant, zhconv};
+
+pub static FOLIA_URL: OnceLock<String> = OnceLock::new();
+pub static FOLIA_TOKEN: OnceLock<String> = OnceLock::new();
 
 /// Arg Parser
 #[derive(Parser, Debug)]
@@ -139,7 +145,7 @@ fn update_lyrics(lyric: Vec<UnifiedLines>) {
 }
 
 /// 查询 Folia 生成的连接文件并自动返回接口信息
-pub fn get_stage_api() -> Result<(String, String), Box<dyn Error + Send + Sync>> {
+pub fn get_stage_api() -> Result<(), Box<dyn Error + Send + Sync>> {
     let connection_file =
         || dirs::data_dir().map(|dir| dir.join("folia").join("stage").join("connection.json"));
 
@@ -161,7 +167,14 @@ pub fn get_stage_api() -> Result<(String, String), Box<dyn Error + Send + Sync>>
     let reader = BufReader::new(file);
     let stage_api: StageApi = serde_json::from_reader(reader)?;
 
-    Ok((stage_api.base_url, stage_api.token))
+    FOLIA_URL
+        .set(stage_api.base_url)
+        .map_err(|_| "URL 重复初始化")?;
+    FOLIA_TOKEN
+        .set(format!("Bearer {}", stage_api.token))
+        .map_err(|_| "Token 重复初始化")?;
+
+    Ok(())
 }
 
 /// 计算余弦相似度
@@ -333,4 +346,52 @@ fn extract_version_tags(title: &str) -> Vec<String> {
 /// 判断两首歌是否为严格意义上的同一版本
 pub fn is_same_version(title_a: &str, title_b: &str) -> bool {
     extract_version_tags(title_a) == extract_version_tags(title_b)
+}
+
+/// 向 Folia 发送当前播放歌曲的信息
+pub async fn post_media_session(
+    client: &Client,
+    media_session: &StageLyricsRequest,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let url = format!("{}/stage/lyrics", FOLIA_URL.get().unwrap());
+
+    let resp = client.post(url).json(&media_session).send().await?;
+    match resp.status() {
+        StatusCode::OK => {}
+        _ => {
+            error!("MediaSession 发送异常: {}", resp.text().await.unwrap());
+        }
+    }
+
+    Ok(())
+}
+
+/// 向 Folia 更新当前播放歌曲的位置以及播放状态
+pub async fn post_track_details(
+    client: &Client,
+    clock_session: &StageLyricsClockRequest,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let url = format!("{}/stage/lyrics/clock", FOLIA_URL.get().unwrap());
+
+    let resp = client.post(url).json(&clock_session).send().await?;
+    match resp.status() {
+        StatusCode::OK => {}
+        _ => {
+            error!("MediaSession 发送异常: {}", resp.text().await.unwrap());
+        }
+    }
+
+    Ok(())
+}
+
+/// 让 Folia 释放无用资源
+pub async fn release_media_session(client: &Client) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let url = format!("{}/stage/state", FOLIA_URL.get().unwrap());
+    let _ = client
+        .delete(url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await;
+
+    Ok(())
 }

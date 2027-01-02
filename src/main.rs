@@ -16,15 +16,12 @@ use nowhear::Track;
 use nowhear::types::PlaybackState::*;
 use nowhear::{Artwork, MediaEvent, MediaSource, MediaSourceBuilder};
 use reqwest::Client;
-use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 
 use futures::StreamExt;
 use tokio::signal;
 use tracing::{Level, error, info, warn};
 
-static FOLIA_URL: OnceLock<String> = OnceLock::new();
-static FOLIA_TOKEN: OnceLock<String> = OnceLock::new();
 static E5_MODEL_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 #[tokio::main]
@@ -79,12 +76,7 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!("尝试读取 Folia 配置文件");
-    let (url, token) = get_stage_api()?;
-
-    FOLIA_URL.set(url).map_err(|_| "URL 重复初始化")?;
-    FOLIA_TOKEN
-        .set(format!("Bearer {}", token))
-        .map_err(|_| "Token 重复初始化")?;
+    let _ = get_stage_api()?;
 
     info!("初始化 multilingual-e5-base 模型 若没有该模型请自行下载");
     let model = match E5_MODEL_PATH.get() {
@@ -112,12 +104,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     // 释放 Folia Stage 状态
-    let url = format!("{}/stage/state", FOLIA_URL.get().unwrap());
-    let _ = folia_client
-        .delete(url)
-        .timeout(std::time::Duration::from_secs(2))
-        .send()
-        .await;
+    let _ = release_media_session(&folia_client).await?;
 
     result
 }
@@ -177,8 +164,6 @@ async fn start_service(
                     None => (None, None),
                 };
 
-                let url = format!("{}/stage/lyrics", FOLIA_URL.get().unwrap());
-
                 let req = StageLyricsRequest {
                     title: Some(track.title),
                     artist: Some(track.artist.join(", ")),
@@ -190,14 +175,7 @@ async fn start_service(
                     position_ms: Some(0),
                     paused: Some(false),
                 };
-
-                let resp = client.post(url).json(&req).send().await?;
-                match resp.status() {
-                    StatusCode::OK => {}
-                    _ => {
-                        error!("MediaSession 发送异常: {}", resp.text().await.unwrap());
-                    }
-                }
+                let _ = post_media_session(&client, &req).await?;
             }
 
             MediaEvent::StateChanged {
@@ -205,36 +183,17 @@ async fn start_service(
                 state,
             } => match state {
                 Playing => {
-                    let clock_url = format!("{}/stage/lyrics/clock", FOLIA_URL.get().unwrap());
                     update_status(false);
                     let clock_req = get_stage_lyrics_clock();
-                    let resp = client.post(clock_url).json(&*clock_req).send().await?;
-                    match resp.status() {
-                        StatusCode::OK => {}
-                        _ => {
-                            error!("MediaSession 发送异常: {}", resp.text().await?);
-                        }
-                    }
+                    let _ = post_track_details(&client, &*clock_req).await?;
                 }
                 Paused => {
-                    let clock_url = format!("{}/stage/lyrics/clock", FOLIA_URL.get().unwrap());
                     update_status(true);
                     let clock_req = get_stage_lyrics_clock();
-                    let resp = client.post(clock_url).json(&*clock_req).send().await?;
-                    match resp.status() {
-                        StatusCode::OK => {}
-                        _ => {
-                            error!("MediaSession 发送异常: {}", resp.text().await?);
-                        }
-                    }
+                    let _ = post_track_details(&client, &*clock_req).await?;
                 }
                 Stopped => {
-                    let url = format!("{}/stage/state", FOLIA_URL.get().unwrap());
-                    let _ = client
-                        .delete(url)
-                        .timeout(std::time::Duration::from_secs(2))
-                        .send()
-                        .await;
+                    let _ = release_media_session(&client).await?;
                 }
             },
 
@@ -242,18 +201,11 @@ async fn start_service(
                 player_name: _,
                 position,
             } => {
-                let url = format!("{}/stage/lyrics/clock", FOLIA_URL.get().unwrap());
                 let ps = position.as_millis();
                 update_position(ps, false);
 
                 let clock_req = get_stage_lyrics_clock();
-                let resp = client.post(url).json(&*clock_req).send().await?;
-                match resp.status() {
-                    StatusCode::OK => {}
-                    _ => {
-                        error!("MediaSession 发送异常: {}", resp.text().await?);
-                    }
-                }
+                let _ = post_track_details(&client, &*clock_req).await?;
             }
 
             _ => {}
