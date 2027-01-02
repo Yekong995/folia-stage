@@ -3,30 +3,29 @@ header = ""
 
 body = """
 {% for group, commits in commits | group_by(attribute="group") %}
-## {{ group }}
+## {{ group | split(pat="|") | last }}
 {% for commit in commits %}
-- {{ commit.message }}
+- {{ commit.breaking_description | default(value=commit.message) | split(pat="\n") | first | trim }}
 {%- endfor %}
 {% endfor %}
 """
 
 footer = ""
 trim = true
+format = true
 
 [git]
 conventional_commits = true
-filter_unconventional = false
+filter_unconventional = true
 
+# 数字前缀固定分组顺序，仅用于排序。
 commit_parsers = [
-    { message = "^feat", group = "🚀 新增功能" },
-    { message = "^fix", group = "🐛 问题修复" },
-    { message = "^perf", group = "⚡ 性能优化" },
-    { message = "^refactor", group = "♻️ 代码重构" },
-    { message = "^docs", skip = true },
-    { message = "^test", skip = true },
-    { message = "^chore", skip = true },
-    { message = "^ci", skip = true },
-    { message = ".*", group = "📦 其他更新" },
+    { field = "breaking", pattern = "^true$", group = "0|⚠️ 破坏性变更" },
+    { message = '^feat(\([^)]+\))?!?: ', group = "1|🚀 新增功能" },
+    { message = '^fix(\([^)]+\))?!?: ', group = "2|🐛 问题修复" },
+    { message = '^perf(\([^)]+\))?!?: ', group = "3|⚡ 性能优化" },
+    { message = '^refactor(\([^)]+\))?!?: ', group = "4|♻️ 代码重构" },
+    { message = ".*", skip = true },
 ]
 
 tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$'
