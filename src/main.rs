@@ -78,7 +78,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    info!("尝试读取 connection.json");
+    info!("尝试读取 Folia 配置文件");
     let (url, token) = get_stage_api()?;
 
     FOLIA_URL.set(url).map_err(|_| "URL 重复初始化")?;

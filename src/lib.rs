@@ -59,6 +59,7 @@ pub struct ConfigFile {
     pub e5_model_path: String,
 }
 
+/// 设定界面 设定完成后直接启动主程序
 pub fn config_screen() -> Result<(), Box<dyn Error>> {
     cliclack::intro("Folia-Stage 配置界面")?;
 
@@ -139,19 +140,18 @@ fn update_lyrics(lyric: Vec<UnifiedLines>) {
 
 /// 查询 Folia 生成的连接文件并自动返回接口信息
 pub fn get_stage_api() -> Result<(String, String), Box<dyn Error + Send + Sync>> {
+    let connection_file =
+        || dirs::data_dir().map(|dir| dir.join("folia").join("stage").join("connection.json"));
+
     #[cfg(target_os = "linux")]
     let folia_connection_data = dirs::runtime_dir()
-        .or_else(dirs::data_dir)
-        .ok_or(UtilError::DirError)?
-        .join("folia")
-        .join("stage.json");
+        .map(|dir| dir.join("folia").join("stage.json"))
+        .filter(|path| path.is_file())
+        .or_else(connection_file)
+        .ok_or(UtilError::DirError)?;
 
     #[cfg(not(target_os = "linux"))]
-    let folia_connection_data = dirs::data_dir()
-        .ok_or(UtilError::DirError)?
-        .join("folia")
-        .join("stage")
-        .join("connection.json");
+    let folia_connection_data = connection_file().ok_or(UtilError::DirError)?;
 
     if !folia_connection_data.exists() {
         Err(UtilError::FileMissing)?
